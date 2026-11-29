@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>The Moon</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=EB+Garamond:ital,wght@0,500;1,500&display=swap" rel="stylesheet">
+<style>
+/*
+VOICE: quiet, instrument-like; the Moon speaks, the interface whispers.
+IDEA: a lunar atlas viewed through a spacecraft window, with a small frosted instrument plate.
+PICTURE: the full-bleed WebGL Moon itself.
+COLOUR and TYPE: black space; pale frosted-glass plates (#f3f2ee) with graphite ink (#1d2124) and a steel-blue accent; Barlow for instruments, EB Garamond for atlas labels.
+LAYOUT: HUD plate bottom-centre on laptops, top-left on phones; pause and search buttons stacked top-right; joystick bottom-left on touch.
+*/
+:root{--glass:rgba(243,242,238,.80);--glass2:rgba(243,242,238,.92);--ink:#1d2124;--mute:#5d666c;--acc:#2f6c8a;--line:rgba(29,33,36,.12)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
+body{font:500 14px/1.4 Barlow,system-ui,sans-serif;color:var(--ink)}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#gl{opacity:0;transition:opacity 1.6s ease;outline:none}
+body.ready #gl{opacity:1}
+#labels{pointer-events:none}
+.plate{background:var(--glass);-webkit-backdrop-filter:blur(14px) saturate(1.1);backdrop-filter:blur(14px) saturate(1.1);border:1px solid rgba(255,255,255,.5);box-shadow:0 6px 24px rgba(0,0,0,.35);border-radius:14px}
+#hud{position:fixed;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:stretch;padding:4px;gap:0;z-index:5;opacity:0;transition:opacity 1s ease .6s}
+body.ready #hud,body.ready .btn{opacity:1}
+.cell{display:flex;flex-direction:column;justify-content:center;padding:6px 14px;gap:1px;white-space:nowrap}
+.cell+.cell{border-left:1px solid var(--line)}
+.k{font-size:11px;font-weight:500;color:var(--mute)}
+.v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:.01em}
+#alt{min-width:7.2ch}
+#pos{min-width:17ch}
+.tog{flex-direction:row;align-items:center;gap:10px;cursor:pointer}
+.tog input{position:absolute;opacity:0;width:1px;height:1px}
+.sw{width:36px;height:20px;border-radius:10px;background:rgba(29,33,36,.22);position:relative;transition:background .2s;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .2s}
+.tog input:checked+.sw{background:var(--acc)}
+.tog input:checked+.sw::after{transform:translateX(16px)}
+.tog input:focus-visible+.sw{outline:2px solid var(--acc);outline-offset:2px}
+.btn{position:fixed;right:max(16px,env(safe-area-inset-right));width:44px;height:44px;display:grid;place-items:center;border-radius:12px;cursor:pointer;color:var(--ink);z-index:6;opacity:0;transition:opacity 1s ease .6s;padding:0}
+.btn svg{width:20px;height:20px}
+.btn:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#pauseBtn{top:max(16px,env(safe-area-inset-top))}
+#searchBtn{top:calc(max(16px,env(safe-area-inset-top)) + 54px)}
+#search{position:fixed;top:calc(max(16px,env(safe-area-inset-top)) + 54px);right:calc(max(16px,env(safe-area-inset-right)) + 54px);width:min(340px,calc(100vw - 92px));z-index:7;padding:8px;background:var(--glass2)}
+.field{position:relative}
+#q,#ghost{font:500 16px Barlow,system-ui,sans-serif;width:100%;height:40px;padding:0 12px;border-radius:9px}
+#q{border:1px solid var(--line);background:rgba(255,255,255,.75);color:var(--ink);position:relative;z-index:1;background:transparent}
+#ghost{position:absolute;inset:0;display:flex;align-items:center;color:#9aa2a7;pointer-events:none;background:rgba(255,255,255,.75);white-space:pre;overflow:hidden;border:1px solid transparent}
+#q:focus{outline:2px solid var(--acc);outline-offset:0}
+#sug{list-style:none;margin:6px 0 0;padding:0;max-height:min(360px,55vh);overflow:auto}
+#sug li{display:flex;flex-direction:column;padding:7px 10px;border-radius:8px;cursor:pointer}
+#sug li[aria-selected=true],#sug li:hover{background:rgba(47,108,138,.12)}
+.nm{font-weight:600;font-size:15px}
+.mt{font-size:12px;color:var(--mute)}
+#pause{position:fixed;inset:0;z-index:20;display:grid;place-items:center;background:rgba(10,12,14,.12);padding:16px}
+#pause[hidden],#search[hidden],#nogl[hidden]{display:none}
+.card{max-width:620px;width:100%;max-height:calc(100dvh - 32px);overflow:auto;padding:20px 24px 18px;background:rgba(243,242,238,.74)}
+.card h2{font:500 30px/1.05 "EB Garamond",Georgia,serif;margin:0 0 2px}
+.card .sub{color:var(--mute);margin:0 0 6px}
+.card h3{font-size:12px;font-weight:600;color:var(--mute);margin:12px 0 4px}
+.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 18px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px solid var(--line)}
+.row b{font-weight:600}
+.setting{position:relative}
+kbd{font:600 12px Barlow,sans-serif;padding:1px 7px;border-radius:5px;background:#fff;border:1px solid var(--line);box-shadow:0 1px 0 var(--line)}
+.credits{font-size:12.5px;color:var(--mute);margin:12px 0 0;line-height:1.45}
+.credits a{color:var(--acc)}
+#resume{margin-top:12px;height:44px;padding:0 22px;border-radius:10px;border:0;background:var(--acc);color:#fff;font:600 15px Barlow,sans-serif;cursor:pointer}
+#resume:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.touchonly{display:none}
+body.touch .touchonly{display:block}
+#joy{position:fixed;left:max(22px,env(safe-area-inset-left));bottom:max(22px,env(safe-area-inset-bottom));width:124px;height:124px;border-radius:50%;z-index:6;display:none;touch-action:none;background:rgba(243,242,238,.18);border:1px solid rgba(255,255,255,.35);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+body.touch #joy{display:block}
+#knob{position:absolute;left:50%;top:50%;width:50px;height:50px;margin:-25px 0 0 -25px;border-radius:50%;background:var(--glass2);box-shadow:0 3px 12px rgba(0,0,0,.4);transition:transform .12s ease-out}
+#joy:active #knob{transition:none}
+#nogl{position:fixed;inset:0;display:grid;place-items:center;color:#eee;text-align:center;padding:24px}
+@media (max-width:700px),(pointer:coarse) and (max-width:1000px){
+  #hud{left:max(12px,env(safe-area-inset-left));top:max(12px,env(safe-area-inset-top));bottom:auto;transform:none;flex-direction:column;padding:2px}
+  .cell{padding:6px 12px}
+  .cell+.cell{border-left:0;border-top:1px solid var(--line)}
+  .v{font-size:14px}
+  #pos{min-width:0;white-space:pre-line}
+  .ctl{grid-template-columns:minmax(0,1fr)}
+  .card{padding:20px 18px}
+  #search{right:calc(max(12px,env(safe-area-inset-right)) + 54px)}
+  .btn{right:max(12px,env(safe-area-inset-right))}
+  #pauseBtn{top:max(12px,env(safe-area-inset-top))}
+  #searchBtn{top:calc(max(12px,env(safe-area-inset-top)) + 54px)}
+  #search{top:calc(max(12px,env(safe-area-inset-top)) + 54px)}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="gl" tabindex="0" aria-label="Interactive 3D view of the Moon"></canvas>
+<canvas id="labels" aria-hidden="true"></canvas>
+
+<div id="hud" class="plate" role="status">
+  <div class="cell"><span class="k">Distance to surface</span><span class="v" id="alt">—</span></div>
+  <div class="cell"><span class="k">Position</span><span class="v" id="pos">—</span></div>
+  <label class="cell tog"><span class="k">Labels</span><input type="checkbox" id="labToggle" role="switch"><span class="sw"></span></label>
+</div>
+
+<button id="pauseBtn" class="btn plate" aria-label="Pause and show controls" aria-expanded="false">
+  <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><rect x="4.5" y="3.5" width="3.6" height="13" rx="1.2"/><rect x="11.9" y="3.5" width="3.6" height="13" rx="1.2"/></svg>
+</button>
+<button id="searchBtn" class="btn plate" aria-label="Search lunar features" aria-expanded="false">
+  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M12.6 12.6 17 17"/></svg>
+</button>
+
+<div id="search" class="plate" hidden>
+  <div class="field"><div id="ghost" aria-hidden="true"></div><input id="q" type="text" autocomplete="off" spellcheck="false" placeholder="Search craters, maria, mountains…" aria-label="Search lunar features" role="combobox" aria-controls="sug" aria-expanded="true"></div>
+  <ul id="sug" role="listbox" aria-label="Suggestions"></ul>
+</div>
+
+<div id="joy" aria-label="Movement joystick"><div id="knob"></div></div>
+
+<div id="pause" hidden>
+  <div class="card plate" role="dialog" aria-modal="true" aria-labelledby="ph">
+    <h2 id="ph">Paused</h2>
+    <p class="sub">Movement is locked while this menu is open.</p>
+    <div class="ctl">
+      <div>
+        <h3>Keyboard &amp; mouse</h3>
+        <div class="row"><b>Move forward / back</b><span><kbd>W</kbd> <kbd>S</kbd></span></div>
+        <div class="row"><b>Move left / right</b><span><kbd>A</kbd> <kbd>D</kbd></span></div>
+        <div class="row"><b>Descend</b><span><kbd>Shift</kbd></span></div>
+        <div class="row"><b>Climb</b><span><kbd>Space</kbd></span></div>
+        <div class="row"><b>Look around</b><span>Drag</span></div>
+        <div class="row"><b>Zoom</b><span>Scroll</span></div>
+        <div class="row"><b>Reset view</b><span><kbd>R</kbd> or double-click</span></div>
+        <div class="row"><b>Pause</b><span><kbd>Esc</kbd></span></div>
+      </div>
+      <div>
+        <h3>Touch</h3>
+        <div class="row"><b>Move</b><span>Joystick</span></div>
+        <div class="row"><b>Look around</b><span>Swipe</span></div>
+        <div class="row"><b>Descend / climb</b><span>Pinch</span></div>
+        <div class="row"><b>Reset view</b><span>Double-tap</span></div>
+      </div>
+    </div>
+    <h3>Look</h3>
+    <label class="row tog setting"><b>Invert Y</b><input type="checkbox" id="invY" role="switch"><span class="sw"></span></label>
+    <p class="credits">Movement is relative to where you face, so the poles are no obstacle. Speed scales with height: a stroll at the surface, a sweep across the globe from orbit. The view tilts toward the horizon as you descend. Real imagery holds down to about 90&nbsp;km; closer than that, finer craters, rocks and regolith are generated to continue the real terrain.</p><p class="credits">Imagery: NASA/GSFC/Arizona State University, LRO Camera WAC global mosaic (100&nbsp;m). Elevation: NASA LRO LOLA gridded DEM (128&nbsp;px/°). Names: IAU Gazetteer of Planetary Nomenclature (USGS). Stars: HYG database v4.1.</p>
+    <button id="resume">Resume</button>
+  </div>
+</div>
+<div id="nogl" hidden>This view needs WebGL 2, which this browser does not provide.</div>
+<script src="js/main.js"></script>
+</body>
+</html>
