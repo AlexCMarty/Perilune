@@ -33,12 +33,15 @@ npm run dev
 # then open http://localhost:8000
 ```
 
-`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/` and copies `data/` with it. Imagery and elevation stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`; a production host has to expose those paths next to the built page. `npm run preview` does that locally.
+`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/`, copies `data/` with it, and refreshes the browser bundle in `js/`. Imagery and elevation stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`. `npm run preview` serves the built page with those paths locally.
+
+GitHub Pages publishes the repository root and does not run Vite. The live site loads the committed `js/` bundle, so commit the result of `npm run build` whenever viewer source changes.
 
 ## Layout
 
 ```
 index.html        HUD, pause menu, search panel, joystick
+js/               browser bundle published by GitHub Pages (`npm run build`)
 src/main.ts       composition root
 src/app/          frame loop, tiles, GPU resources, input, search UI
 src/geo/          camera, cube sphere, vectors, matrices

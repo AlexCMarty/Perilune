@@ -11,6 +11,39 @@ const root = path.dirname(fileURLToPath(import.meta.url));
  * fetched by URL. Vite only serves source and index.html, so dev and preview
  * read those trees directly instead of copying them into dist/.
  */
+/**
+ * GitHub Pages publishes this repository as static files and does not run Vite.
+ * index.html loads js/main.js. Dev and production builds still compile src/main.ts;
+ * the finished bundle is copied back to js/ so the live site can execute it.
+ */
+function publishPagesBundle(): Plugin {
+  return {
+    name: 'perilune-pages-bundle',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html: string): string {
+        return html.replaceAll('src="js/main.js"', 'src="/src/main.ts"');
+      },
+    },
+    writeBundle() {
+      const builtDir = path.join(root, 'dist/js');
+      const entry = path.join(builtDir, 'main.js');
+      if (!fs.existsSync(entry)) throw new Error('Vite did not emit dist/js/main.js for GitHub Pages');
+      const worker = fs.readFileSync(entry, 'utf8').match(/new URL\("([^"]+\.js)"/);
+      if (!worker?.[1]) throw new Error('built js/main.js does not launch a JavaScript worker');
+      const workerFile = path.join(root, 'dist', worker[1].replace(/^\//, ''));
+      if (!fs.existsSync(workerFile)) throw new Error(`built worker is missing: ${worker[1]}`);
+      const published = path.join(root, 'js');
+      fs.rmSync(published, { recursive: true, force: true });
+      fs.cpSync(builtDir, published, { recursive: true });
+      const assets = path.join(root, 'dist/assets');
+      const publishedAssets = path.join(root, 'assets');
+      fs.rmSync(publishedAssets, { recursive: true, force: true });
+      if (fs.existsSync(assets)) fs.cpSync(assets, publishedAssets, { recursive: true });
+    },
+  };
+}
+
 function serveRepoAssets(): Plugin {
   const mount = (middlewares: Connect.Server): void => {
     middlewares.use((req, res, next) => {
@@ -64,7 +97,7 @@ function serveRepoAssets(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [serveRepoAssets()],
+  plugins: [publishPagesBundle(), serveRepoAssets()],
   server: { port: 8000 },
   preview: { port: 8000 },
   build: {
@@ -72,6 +105,22 @@ export default defineConfig({
     sourcemap: true,
     target: 'es2022',
     chunkSizeWarningLimit: 2000,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'js/main.js',
+        chunkFileNames: 'js/[name].js',
+        assetFileNames: 'js/[name][extname]',
+      },
+    },
+  },
+  worker: {
+    rollupOptions: {
+      output: {
+        entryFileNames: 'js/worker.js',
+        chunkFileNames: 'js/[name].js',
+        assetFileNames: 'js/[name][extname]',
+      },
+    },
   },
   test: {
     environment: 'node',

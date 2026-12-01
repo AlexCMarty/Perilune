@@ -9,8 +9,9 @@ them into `dist/`.
 
 ## Repository map
 
-- `index.html` contains the page structure and all UI styling.
-- `src/main.ts` is the composition root.
+- `index.html` contains the page structure and all UI styling. Its module script is `js/main.js`.
+- `js/` is the browser bundle GitHub Pages serves. `npm run build` refreshes it from `src/`; commit that output when viewer source changes.
+- `src/main.ts` is the composition root. Dev and `vite build` compile it; Pages does not.
 - `src/app/` contains the frame loop, tile streaming, GPU resources, input, and UI.
 - `src/geo/`, `src/terrain/`, `src/render/`, `src/search/`, and `src/tiles/` hold the pure, tested modules.
 - `src/gl/` contains shaders and program linking.
@@ -31,7 +32,7 @@ npm run typecheck
 npm run build
 ```
 
-WebGL 2 is required. `python3 -m http.server` does not compile TypeScript.
+WebGL 2 is required. GitHub Pages serves the repository root as static files, so `index.html` must keep loading `js/main.js`. `npm run dev` rewrites that tag to `src/main.ts` in memory. A static server executes the committed bundle and does not compile TypeScript.
 
 For browser-facing changes, manually verify startup, rendering, keyboard and
 touch controls where relevant, pause/search UI, labels, and the browser
