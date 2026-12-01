@@ -2,16 +2,20 @@
 
 ## Project overview
 
-Perilune is a dependency-free, static WebGL 2 Moon viewer. It has no package
-manager, bundler, or application server. The browser loads the source files and
-prebuilt data assets directly.
+Perilune is a static WebGL 2 Moon viewer. The runtime has no dependencies. TypeScript,
+Vite, and Vitest are development dependencies. Imagery and elevation stay as
+prebuilt files under `t/` and are fetched by URL; the bundler does not copy
+them into `dist/`.
 
 ## Repository map
 
 - `index.html` contains the page structure and all UI styling.
-- `js/main.js` contains rendering, shaders, camera/input handling, tile
-  streaming, labels, and search.
-- `js/worker.js` decodes elevation data and builds terrain meshes off-thread.
+- `src/main.ts` is the composition root.
+- `src/app/` contains the frame loop, tile streaming, GPU resources, input, and UI.
+- `src/geo/`, `src/terrain/`, `src/render/`, `src/search/`, and `src/tiles/` hold the pure, tested modules.
+- `src/gl/` contains shaders and program linking.
+- `src/worker.ts` decodes elevation data and builds terrain meshes off-thread.
+- `tests/` is the Vitest suite. `tests/source.test.ts` rejects `any` and TypeScript suppression comments in `src/`.
 - `data/` contains lunar feature names and the star catalogue.
 - `t/` contains generated imagery and elevation bundles used at runtime.
 - `pipeline/` contains Python scripts for generating `t/` from NASA source data.
@@ -19,15 +23,15 @@ prebuilt data assets directly.
 
 ## Development
 
-There is no build step and there are no automated tests or lint commands.
-Serve the repository over HTTP because the viewer uses `fetch` and a Web
-Worker:
-
 ```sh
-python3 -m http.server 8000
+npm install
+npm run dev       # http://localhost:8000
+npm test
+npm run typecheck
+npm run build
 ```
 
-Then open `http://localhost:8000`. WebGL 2 is required.
+WebGL 2 is required. `python3 -m http.server` does not compile TypeScript.
 
 For browser-facing changes, manually verify startup, rendering, keyboard and
 touch controls where relevant, pause/search UI, labels, and the browser
@@ -35,14 +39,17 @@ console. Check both desktop and narrow layouts for UI changes.
 
 ## Implementation constraints
 
-- Keep the runtime dependency-free unless a change explicitly requires
-  otherwise.
+- Keep the runtime dependency-free. TypeScript, Vite, and Vitest stay in
+  `devDependencies`.
+- Do not use `any`, `@ts-ignore`, `@ts-expect-error`, or `@ts-nocheck`. The one
+  allowed `as unknown as` is the worker global in `src/worker.ts`.
 - Preserve compatibility between cube-sphere constants and face orientation in
-  `pipeline/cube.py`, `js/main.js`, and `js/worker.js`.
+  `pipeline/cube.py` and `src/geo/constants.ts`. `tests/geo.test.ts` reads the
+  Python constants.
 - Treat rendering and terrain code as performance-sensitive. Avoid per-frame or
   per-vertex allocations and measure meaningful performance changes.
 - Keep worker message formats and transferable-buffer ownership synchronized
-  between `js/main.js` and `js/worker.js`.
+  between `src/app/jobs.ts`, `src/terrain/protocol.ts`, and `src/worker.ts`.
 - Preserve keyboard, pointer, and touch behavior when changing input handling.
 - Maintain accessible names, focus behavior, and reduced-motion support in UI
   changes.

@@ -1,0 +1,20 @@
+/**
+ * Address of a quadtree cell inside a packed imagery/elevation bundle.
+ * The layout matches `layout()` in `pipeline/pack2.py`.
+ * Returns [bundle name, column, row] with row 0 at the bottom of the atlas.
+ */
+export function cellOf(level: number, face: number, x: number, y: number): [string, number, number] {
+  if (level === 0) return ['base', face, 0];
+  if (level === 1) return ['base', face, 1 + x + 2 * y];
+  if (level === 2) return [`l2/${face}`, x, 3 - y];
+  if (level <= 4) {
+    const shift = level - 1;
+    const X = x >> shift;
+    const Y = y >> shift;
+    const name = `a/${face}_${X}_${Y}`;
+    if (level === 4) return [name, x - (X << 3), 7 - (y - (Y << 3))];
+    return [name, 8 + x - (X << 2), 3 - (y - (Y << 2))];
+  }
+  const folder = level === 5 ? 'b' : 'c';
+  return [`${folder}/${face}_${x >> 3}_${y >> 3}`, x & 7, 7 - (y & 7)];
+}
