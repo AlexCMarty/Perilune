@@ -43,6 +43,14 @@ export function registerTap(
   return { reset: false, state: { lastTap: now, tapPos: [x, y] } };
 }
 
+/** Movement below this, held briefly, is a pin click rather than a look drag. */
+export const PLACE_CLICK_TRAVEL_PX = 8;
+export const PLACE_CLICK_MAX_MS = 800;
+
+export function isPlaceClick(durationMs: number, travelPx: number): boolean {
+  return durationMs < PLACE_CLICK_MAX_MS && travelPx < PLACE_CLICK_TRAVEL_PX;
+}
+
 export function joystickOffset(dx: number, dy: number, max: number): { x: number; y: number; nx: number; ny: number } {
   let x = dx;
   let y = dy;

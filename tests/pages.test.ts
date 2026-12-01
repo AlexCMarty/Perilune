@@ -29,4 +29,13 @@ describe('GitHub Pages entry', () => {
     expect(existsSync(workerFile), workerUrl).toBe(true);
     expect(readFileSync(workerFile, 'utf8')).toContain('postMessage');
   });
+
+  it('offers the six pin colours and undo controls in the HUD', () => {
+    const html = readFileSync(path.join(root, 'index.html'), 'utf8');
+    for (const color of ['red', 'green', 'yellow', 'orange', 'purple', 'blue']) {
+      expect(html).toContain(`data-pin="${color}"`);
+    }
+    expect(html).toContain('id="pinUndo"');
+    expect(html).toContain('id="pinClear"');
+  });
 });

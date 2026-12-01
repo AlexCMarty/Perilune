@@ -79,6 +79,8 @@ const session: Session = {
   counters,
   jobsInFlight: 0,
   showLabels: false,
+  pins: [],
+  pinColor: 'red',
   features: null,
   featureTypes: [],
   starVao: null,

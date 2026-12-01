@@ -22,6 +22,11 @@ WebGL 2 required. The viewer itself has no runtime dependencies. TypeScript, Vit
 | Zoom | Scroll | Pinch |
 | Reset view | <kbd>R</kbd> or double-click | Double-tap |
 | Pause / controls | <kbd>Esc</kbd> | Pause button |
+| Drop a pin | Choose a colour in the bottom bar, then click the surface. Each colour is its own chain: three clicks draw two measured lines | Choose a colour, then tap |
+| Remove the last pin | Right-click, <kbd>Backspace</kbd>, or Undo | Undo |
+| Clear one colour | Clear | Clear |
+
+A double-click or double-tap still resets the view. Pins dropped by that double-click are removed with it, so a reset does not leave a stray marker. Distances are measured along the surface, at the average height of the two pins, and drawn above the midpoint of the line.
 
 ## Run locally
 

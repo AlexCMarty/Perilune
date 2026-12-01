@@ -1,12 +1,18 @@
 import { applyLookDrag, applyWheelZoom, pinchAltitude } from '../geo/camera';
-import { joystickOffset, registerTap } from '../input/intent';
+import { isPlaceClick, joystickOffset, PLACE_CLICK_TRAVEL_PX, registerTap } from '../input/intent';
+import { placePin, removeActivePin, undoDoubleClickPins } from './measure';
 import { resetHeading } from './navigation';
 import type { Session } from './session';
 
 const MOVE_CODES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'ShiftRight', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 
 function typing(): boolean {
-  return document.activeElement instanceof HTMLInputElement;
+  const el = document.activeElement;
+  return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+}
+
+function shortcutBlocked(): boolean {
+  return typing() || document.activeElement instanceof HTMLButtonElement;
 }
 
 export function installInput(session: Session): void {
@@ -24,7 +30,12 @@ export function installInput(session: Session): void {
       event.preventDefault();
       return;
     }
-    if (typing() || session.paused) return;
+    if ((event.code === 'Backspace' || event.code === 'Delete') && !typing() && !session.paused) {
+      removeActivePin(session);
+      event.preventDefault();
+      return;
+    }
+    if (shortcutBlocked() || session.paused) return;
     if (MOVE_CODES.includes(event.code)) {
       session.keys.add(event.code);
       event.preventDefault();
@@ -39,7 +50,7 @@ export function installInput(session: Session): void {
     if (session.paused) return;
     canvas.setPointerCapture(event.pointerId);
     session.pointers.set(event.pointerId, {
-      x: event.clientX, y: event.clientY, x0: event.clientX, y0: event.clientY, t0: performance.now(),
+      x: event.clientX, y: event.clientY, x0: event.clientX, y0: event.clientY, t0: performance.now(), drag: false,
     });
     if (session.pointers.size === 2) {
       const [a, b] = [...session.pointers.values()];
@@ -55,7 +66,14 @@ export function installInput(session: Session): void {
     pointer.x = event.clientX;
     pointer.y = event.clientY;
     if (session.pointers.size === 1) {
-      applyLookDrag(session.cam, dx, dy, session.fovY, session.height / session.dpr, session.invertY);
+      const cssHeight = session.height / session.dpr;
+      if (!pointer.drag) {
+        if (Math.hypot(event.clientX - pointer.x0, event.clientY - pointer.y0) < PLACE_CLICK_TRAVEL_PX) return;
+        pointer.drag = true;
+        applyLookDrag(session.cam, event.clientX - pointer.x0, event.clientY - pointer.y0, session.fovY, cssHeight, session.invertY);
+      } else {
+        applyLookDrag(session.cam, dx, dy, session.fovY, cssHeight, session.invertY);
+      }
     } else if (session.pointers.size === 2 && session.pinch) {
       const [a, b] = [...session.pointers.values()];
       if (!a || !b) return;
@@ -63,28 +81,35 @@ export function installInput(session: Session): void {
       session.cam.h = pinchAltitude(session.pinch.h, session.pinch.d, distance);
     }
   });
+  let lastDoubleAt = -1e9;
+  const handleDouble = (now: number): void => {
+    if (session.paused || now - lastDoubleAt < 50) return;
+    lastDoubleAt = now;
+    undoDoubleClickPins(session, now);
+    resetHeading(session.cam);
+  };
   const endPointer = (event: PointerEvent): void => {
     const pointer = session.pointers.get(event.pointerId);
+    const wasPinch = session.pinch !== null || session.pointers.size > 1;
     session.pointers.delete(event.pointerId);
     if (session.pointers.size < 2) session.pinch = null;
-    if (pointer && event.type === 'pointerup' && event.pointerType !== 'mouse') {
-      const tap = registerTap(
-        session.taps,
-        performance.now(),
-        event.clientX,
-        event.clientY,
-        performance.now() - pointer.t0,
-        Math.hypot(event.clientX - pointer.x0, event.clientY - pointer.y0),
-      );
+    if (!pointer || event.type !== 'pointerup') return;
+    const now = performance.now();
+    const travel = Math.hypot(event.clientX - pointer.x0, event.clientY - pointer.y0);
+    const duration = now - pointer.t0;
+    if (!wasPinch && !session.paused && !pointer.drag && isPlaceClick(duration, travel)) {
+      if (event.button === 2) removeActivePin(session);
+      else if (event.button === 0) placePin(session, event.clientX, event.clientY);
+    }
+    if (event.pointerType !== 'mouse') {
+      const tap = registerTap(session.taps, now, event.clientX, event.clientY, duration, travel);
       session.taps = tap.state;
-      if (tap.reset) resetHeading(session.cam);
+      if (tap.reset) handleDouble(now);
     }
   };
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
-  canvas.addEventListener('dblclick', () => {
-    if (!session.paused) resetHeading(session.cam);
-  });
+  canvas.addEventListener('dblclick', () => handleDouble(performance.now()));
   canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
     if (session.paused) return;
