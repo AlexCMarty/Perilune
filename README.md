@@ -10,7 +10,7 @@ An interactive 3D Moon you can fly down to the surface of, in the browser.
 - ~9,000 IAU-named features with labels and type-ahead search
 - Star field from the HYG catalogue
 
-WebGL 2 required. No build step, no dependencies.
+WebGL 2 required. The viewer itself has no runtime dependencies. TypeScript, Vite, and Vitest are development tools.
 
 ## Controls
 
@@ -25,19 +25,27 @@ WebGL 2 required. No build step, no dependencies.
 
 ## Run locally
 
-The page loads its data with `fetch` and a Web Worker, so it needs to be served over HTTP rather than opened as a file:
+The page loads its data with `fetch` and a module worker, so Vite serves it:
 
 ```sh
-python3 -m http.server 8000
+npm install
+npm run dev
 # then open http://localhost:8000
 ```
+
+`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/` and copies `data/` with it. Imagery and elevation stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`; a production host has to expose those paths next to the built page. `npm run preview` does that locally.
 
 ## Layout
 
 ```
 index.html        HUD, pause menu, search panel, joystick
-js/main.js        WebGL 2 renderer, tile quadtree, camera, labels, search, shadows
-js/worker.js      geometry worker: elevation decoding, tile meshes, procedural craters/rocks
+src/main.ts       composition root
+src/app/          frame loop, tiles, GPU resources, input, search UI
+src/geo/          camera, cube sphere, vectors, matrices
+src/terrain/      elevation, meshes, procedural surface, worker protocol
+src/gl/           shaders and program linking
+src/worker.ts     geometry worker
+tests/            Vitest suite for the pure modules
 data/names.json   IAU lunar nomenclature
 data/stars.txt    HYG stars to magnitude 7.5
 t/                imagery (WebP) and elevation (PNG) tile bundles, levels 0–6
