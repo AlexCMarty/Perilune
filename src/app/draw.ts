@@ -31,6 +31,7 @@ import { horizonAngle, tileVisible } from '../render/visibility';
 import { indexRange } from '../tiles/indexes';
 import { chooseStride, shadowStride } from '../tiles/stride';
 import { drawLabels } from './labels';
+import { drawMeasure } from './measure';
 import { updateHud } from './hud';
 import { debugFlags, type Session } from './session';
 import { groundHeight, type Tile } from './tile';
@@ -119,6 +120,7 @@ export function frame(session: Session, now: number): void {
   drawScene(session, vp, sun.exposure, shadows, flags);
   session.perf.gpuEnd();
   drawLabels(session);
+  drawMeasure(session);
   if (window.__dbg) window.__dbg.drawn = session.drawList.length;
   if (session.perf.bench || session.perf.diff) {
     session.gl.readPixels(0, 0, 1, 1, session.gl.RGBA, session.gl.UNSIGNED_BYTE, session.syncPx);

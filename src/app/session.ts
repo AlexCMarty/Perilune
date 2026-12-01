@@ -2,6 +2,7 @@ import type { Camera, Flight } from '../geo/camera';
 import type { Vec3 } from '../geo/constants';
 import type { Vec4 } from '../geo/matrices';
 import type { TapState } from '../input/intent';
+import type { PinColorId, SurfacePin } from '../measure/pins';
 import type { LunarFeature } from '../search/features';
 import type { OptFlags, Tune } from '../render/frame-math';
 import type { BundleCache } from './bundles';
@@ -62,6 +63,7 @@ export interface UiHooks {
   closeSearch(): void;
   openSearch(): void;
   searchOpen(): boolean;
+  syncPins(): void;
 }
 
 export interface PointerSample {
@@ -70,6 +72,7 @@ export interface PointerSample {
   x0: number;
   y0: number;
   t0: number;
+  drag: boolean;
 }
 
 export interface ShadowPassState {
@@ -114,6 +117,8 @@ export interface Session {
   counters: { epoch: number; liveGeoms: number };
   jobsInFlight: number;
   showLabels: boolean;
+  pins: SurfacePin[];
+  pinColor: PinColorId;
   features: LunarFeature[] | null;
   featureTypes: string[];
   starVao: WebGLVertexArrayObject | null;
@@ -157,7 +162,7 @@ export function failingUi(): UiHooks {
   const fail = (): never => {
     throw new Error('UI is not installed');
   };
-  return { togglePause: fail, closeSearch: fail, openSearch: fail, searchOpen: () => false };
+  return { togglePause: fail, closeSearch: fail, openSearch: fail, searchOpen: () => false, syncPins(): void {} };
 }
 
 export function idlePerf(): PerfController {

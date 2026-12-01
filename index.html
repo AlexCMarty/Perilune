@@ -13,14 +13,14 @@ VOICE: quiet, instrument-like; the Moon speaks, the interface whispers.
 IDEA: a lunar atlas viewed through a spacecraft window, with a small frosted instrument plate.
 PICTURE: the full-bleed WebGL Moon itself.
 COLOUR and TYPE: black space; pale frosted-glass plates (#f3f2ee) with graphite ink (#1d2124) and a steel-blue accent; Barlow for instruments, EB Garamond for atlas labels.
-LAYOUT: HUD plate bottom-centre on laptops, top-left on phones; pause and search buttons stacked top-right; joystick bottom-left on touch.
+LAYOUT: HUD plate bottom-centre on laptops, top-left on phones, with pin colours in that plate; pause and search buttons stacked top-right; joystick bottom-left on touch.
 */
 :root{--glass:rgba(243,242,238,.80);--glass2:rgba(243,242,238,.92);--ink:#1d2124;--mute:#5d666c;--acc:#2f6c8a;--line:rgba(29,33,36,.12)}
 *{box-sizing:border-box;min-width:0}
 html,body{margin:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
 body{font:500 14px/1.4 Barlow,system-ui,sans-serif;color:var(--ink)}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
-#gl{opacity:0;transition:opacity 1.6s ease;outline:none}
+#gl{opacity:0;transition:opacity 1.6s ease;outline:none;cursor:crosshair}
 body.ready #gl{opacity:1}
 #labels{pointer-events:none}
 .plate{background:var(--glass);-webkit-backdrop-filter:blur(14px) saturate(1.1);backdrop-filter:blur(14px) saturate(1.1);border:1px solid rgba(255,255,255,.5);box-shadow:0 6px 24px rgba(0,0,0,.35);border-radius:14px}
@@ -32,6 +32,13 @@ body.ready #hud,body.ready .btn{opacity:1}
 .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:.01em}
 #alt{min-width:7.2ch}
 #pos{min-width:17ch}
+#pinCell{white-space:normal}
+.swatches{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pin{width:18px;height:18px;padding:0;border-radius:50%;border:1px solid rgba(29,33,36,.45);cursor:pointer;flex:none}
+.pin[aria-pressed=true]{box-shadow:0 0 0 2px #fff, 0 0 0 4px var(--ink)}
+.pin:focus-visible,.mini:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.mini{height:22px;padding:0 7px;border-radius:7px;border:1px solid var(--line);background:rgba(255,255,255,.72);color:var(--ink);font:600 12px Barlow,sans-serif;cursor:pointer}
+.mini:disabled{opacity:.38;cursor:default}
 .tog{flex-direction:row;align-items:center;gap:10px;cursor:pointer}
 .tog input{position:absolute;opacity:0;width:1px;height:1px}
 .sw{width:36px;height:20px;border-radius:10px;background:rgba(29,33,36,.22);position:relative;transition:background .2s;flex:none}
@@ -102,6 +109,19 @@ body.touch #joy{display:block}
   <div class="cell"><span class="k">Distance to surface</span><span class="v" id="alt">—</span></div>
   <div class="cell"><span class="k">Position</span><span class="v" id="pos">—</span></div>
   <label class="cell tog"><span class="k">Labels</span><input type="checkbox" id="labToggle" role="switch"><span class="sw"></span></label>
+  <div class="cell" id="pinCell">
+    <span class="k">Pins</span>
+    <div class="swatches" role="group" aria-label="Pin colour">
+      <button type="button" class="pin" data-pin="red" aria-pressed="true" aria-label="Red pins"></button>
+      <button type="button" class="pin" data-pin="green" aria-pressed="false" aria-label="Green pins"></button>
+      <button type="button" class="pin" data-pin="yellow" aria-pressed="false" aria-label="Yellow pins"></button>
+      <button type="button" class="pin" data-pin="orange" aria-pressed="false" aria-label="Orange pins"></button>
+      <button type="button" class="pin" data-pin="purple" aria-pressed="false" aria-label="Purple pins"></button>
+      <button type="button" class="pin" data-pin="blue" aria-pressed="false" aria-label="Blue pins"></button>
+      <button type="button" class="mini" id="pinUndo" aria-label="Remove the last red pin" disabled>Undo</button>
+      <button type="button" class="mini" id="pinClear" aria-label="Clear red pins" disabled>Clear</button>
+    </div>
+  </div>
 </div>
 
 <button id="pauseBtn" class="btn plate" aria-label="Pause and show controls" aria-expanded="false">
@@ -142,6 +162,12 @@ body.touch #joy{display:block}
         <div class="row"><b>Reset view</b><span>Double-tap</span></div>
       </div>
     </div>
+    <h3>Measure</h3>
+    <div class="row"><b>Pin colour</b><span>Bottom bar</span></div>
+    <div class="row"><b>Drop a pin</b><span>Click or tap the surface</span></div>
+    <div class="row"><b>Distance</b><span>Above the line between consecutive pins of that colour</span></div>
+    <div class="row"><b>Remove last pin</b><span>Right-click, <kbd>Backspace</kbd>, or Undo</span></div>
+    <div class="row"><b>Clear that colour</b><span>Clear</span></div>
     <h3>Look</h3>
     <label class="row tog setting"><b>Invert Y</b><input type="checkbox" id="invY" role="switch"><span class="sw"></span></label>
     <p class="credits">Movement is relative to where you face, so the poles are no obstacle. Speed scales with height: a stroll at the surface, a sweep across the globe from orbit. The view tilts toward the horizon as you descend. Real imagery holds down to about 90&nbsp;km; closer than that, finer craters, rocks and regolith are generated to continue the real terrain.</p><p class="credits">Imagery: NASA/GSFC/Arizona State University, LRO Camera WAC global mosaic (100&nbsp;m). Elevation: NASA LRO LOLA gridded DEM (128&nbsp;px/°). Names: IAU Gazetteer of Planetary Nomenclature (USGS). Stars: HYG database v4.1.</p>

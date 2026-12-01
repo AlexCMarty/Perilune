@@ -1,5 +1,7 @@
+import { countActivePins, isPinColor, PIN_COLORS, pinColorById } from '../measure/pins';
 import { readStorage, writeStorage } from '../storage';
 import { diameterLabel, ghostCompletion, searchFeatures, shortType, type LunarFeature } from '../search/features';
+import { clearActiveColor, removeActivePin } from './measure';
 import { goToFeature } from './navigation';
 import type { Session } from './session';
 import { invalidate } from './session';
@@ -73,7 +75,38 @@ export function installUi(session: Session): { refresh(): void } {
     } else session.canvas.focus();
   };
 
-  session.ui = { togglePause, closeSearch, openSearch, searchOpen };
+  const swatches = [...document.querySelectorAll<HTMLButtonElement>('#pinCell .pin')];
+  const undo = document.querySelector<HTMLButtonElement>('#pinUndo');
+  const clear = document.querySelector<HTMLButtonElement>('#pinClear');
+  if (swatches.length !== PIN_COLORS.length || !undo || !clear) throw new Error('pin controls are missing');
+
+  const syncPins = (): void => {
+    const color = pinColorById(session.pinColor);
+    const name = color.label.toLowerCase();
+    for (const swatch of swatches) {
+      swatch.setAttribute('aria-pressed', String(swatch.dataset.pin === session.pinColor));
+    }
+    const count = countActivePins(session);
+    undo.disabled = count === 0;
+    clear.disabled = count === 0;
+    undo.setAttribute('aria-label', `Remove the last ${name} pin`);
+    clear.setAttribute('aria-label', `Clear ${name} pins`);
+  };
+
+  for (const swatch of swatches) {
+    const id = swatch.dataset.pin;
+    if (!isPinColor(id)) throw new Error('pin control has an unknown colour');
+    swatch.style.background = pinColorById(id).hex;
+    swatch.addEventListener('click', () => {
+      session.pinColor = id;
+      syncPins();
+    });
+  }
+  undo.addEventListener('click', () => removeActivePin(session));
+  clear.addEventListener('click', () => clearActiveColor(session));
+
+  session.ui = { togglePause, closeSearch, openSearch, searchOpen, syncPins };
+  syncPins();
 
   const labelToggle = document.querySelector<HTMLInputElement>('#labToggle');
   const invert = document.querySelector<HTMLInputElement>('#invY');
