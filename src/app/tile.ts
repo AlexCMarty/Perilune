@@ -7,6 +7,7 @@ import { cellOf } from '../tiles/cell';
 import { strideError } from '../tiles/stride';
 import type { BundleCache } from './bundles';
 import type { JobPool } from './jobs';
+import { copyRedChannel } from './red-channel';
 
 export interface TileHost {
   gl: WebGL2RenderingContext;
@@ -19,6 +20,31 @@ export interface TileHost {
 }
 
 type TileState = -1 | 0 | 1 | 2;
+
+const redScratch = new Uint8Array(IMAGE_TILE_PX * IMAGE_TILE_PX);
+let uploadCanvas: HTMLCanvasElement | null = null;
+let uploadCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Firefox uploads a cropped ImageBitmap through texImage2D as the underlying
+ * source image, so each tile would display its whole atlas. Copy the crop's
+ * red channel out before the upload.
+ */
+function croppedRed(bitmap: ImageBitmap): Uint8Array {
+  if (bitmap.width !== IMAGE_TILE_PX || bitmap.height !== IMAGE_TILE_PX) {
+    throw new Error(`unexpected tile bitmap ${bitmap.width}x${bitmap.height}`);
+  }
+  if (!uploadCtx) {
+    uploadCanvas = document.createElement('canvas');
+    uploadCanvas.width = IMAGE_TILE_PX;
+    uploadCanvas.height = IMAGE_TILE_PX;
+    uploadCtx = uploadCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!uploadCtx) throw new Error('2d context unavailable');
+  uploadCtx.drawImage(bitmap, 0, 0);
+  copyRedChannel(uploadCtx.getImageData(0, 0, IMAGE_TILE_PX, IMAGE_TILE_PX).data, redScratch);
+  return redScratch;
+}
 
 /** One cube-sphere quadtree node: bounds, streamed elevation, and an optional GPU mesh. */
 export class Tile {
@@ -149,10 +175,12 @@ export class Tile {
   private upload(mesh: GeomResponse): void {
     const gl = this.host.gl;
     if (this.bitmap) {
+      const red = croppedRed(this.bitmap);
       const tex = gl.createTexture();
       if (!tex) throw new Error('texture allocation failed');
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, this.bitmap);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, IMAGE_TILE_PX, IMAGE_TILE_PX, 0, gl.RED, gl.UNSIGNED_BYTE, red);
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
