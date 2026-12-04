@@ -1,3 +1,5 @@
+import { ELEVATION_TILE_BASE } from '../geo/constants';
+
 const MAP_ID = '282e3f7a4ee92cbbf2d269ec6f5b6305';
 const FETCH_LIMIT = 6;
 const SOFT_CAP = 160e6;
@@ -19,8 +21,17 @@ interface Entry {
 
 interface Queued {
   name: string;
+  elevation: boolean;
   resolve: (bundle: DecodedBundle) => void;
   reject: (error: unknown) => void;
+}
+
+/** The elevation atlas is not in the bucket. The tile keeps coarser elevation and procedural detail. */
+export class MissingTile extends Error {
+  constructor(name: string) {
+    super(`missing elevation ${name}`);
+    this.name = 'MissingTile';
+  }
 }
 
 export interface PngDecode {
@@ -61,6 +72,15 @@ export class BundleCache {
   }
 
   get(name: string): Promise<DecodedBundle> {
+    return this.enqueue(name, false);
+  }
+
+  /** Elevation-only atlas for levels past the local imagery pack. A 404 rejects with `MissingTile`. */
+  getElevation(name: string): Promise<DecodedBundle> {
+    return this.enqueue(name, true);
+  }
+
+  private enqueue(name: string, elevation: boolean): Promise<DecodedBundle> {
     const existing = this.entries.get(name);
     if (existing) {
       existing.touchedAt = performance.now();
@@ -73,7 +93,7 @@ export class BundleCache {
       reject = rej;
     });
     this.entries.set(name, { touchedAt: performance.now(), promise });
-    this.queue.push({ name, resolve, reject });
+    this.queue.push({ name, elevation, resolve, reject });
     this.pump();
     return promise;
   }
@@ -122,19 +142,8 @@ export class BundleCache {
       const job = this.queue.shift();
       if (!job) break;
       this.inFlight++;
-      const located = (ext: 'webp' | 'png'): Promise<Response> => this.mapReady.then((map) => {
-        const key = `t/${job.name}.${ext}`;
-        return fetch(map[key] ?? key);
-      }).then((response) => {
-        if (!response.ok) throw new Error(`${response.status} ${job.name}`);
-        return response;
-      });
-      Promise.all([located('webp').then((response) => response.blob()), located('png').then((response) => response.arrayBuffer())]).then(async ([blob, buffer]) => {
-        const png = await this.decodePng(buffer);
-        const size = blob.size + png.data.length;
-        this.bytes += size;
-        job.resolve({ blob, dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
-      }).catch((error: unknown) => {
+      const finish = job.elevation ? this.fetchElevation(job) : this.fetchImagery(job);
+      finish.catch((error: unknown) => {
         this.entries.delete(job.name);
         job.reject(error);
       }).finally(() => {
@@ -142,6 +151,34 @@ export class BundleCache {
         this.pump();
       });
     }
+  }
+
+  private async fetchImagery(job: Queued): Promise<void> {
+    const located = (ext: 'webp' | 'png'): Promise<Response> => this.mapReady.then((map) => {
+      const key = `t/${job.name}.${ext}`;
+      return fetch(map[key] ?? key);
+    }).then((response) => {
+      if (!response.ok) throw new Error(`${response.status} ${job.name}`);
+      return response;
+    });
+    const [blob, buffer] = await Promise.all([
+      located('webp').then((response) => response.blob()),
+      located('png').then((response) => response.arrayBuffer()),
+    ]);
+    const png = await this.decodePng(buffer);
+    const size = blob.size + png.data.length;
+    this.bytes += size;
+    job.resolve({ blob, dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
+  }
+
+  private async fetchElevation(job: Queued): Promise<void> {
+    const response = await fetch(`${ELEVATION_TILE_BASE}/t/${job.name}.png`);
+    if (response.status === 404) throw new MissingTile(job.name);
+    if (!response.ok) throw new Error(`${response.status} ${job.name}`);
+    const png = await this.decodePng(await response.arrayBuffer());
+    const size = png.data.length;
+    this.bytes += size;
+    job.resolve({ blob: new Blob(), dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
   }
 }
 

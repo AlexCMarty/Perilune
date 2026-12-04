@@ -1,11 +1,11 @@
-import { FACE_ARC_M, IMAGE_LEVELS, IMAGE_TILE_PX, MESH_SIDE, MOON_RADIUS_M, type Vec3 } from '../geo/constants';
+import { ELEVATION_LEVELS, FACE_ARC_M, IMAGE_LEVELS, IMAGE_TILE_PX, MESH_SIDE, MOON_RADIUS_M, type Vec3 } from '../geo/constants';
 import { dirST, faceOf } from '../geo/cube';
 import { len, scl, sub } from '../geo/vec';
-import { demFromAtlas } from '../terrain/dem';
+import { demFromAtlas, type DemGrid } from '../terrain/dem';
 import type { GeomResponse } from '../terrain/protocol';
 import { cellOf } from '../tiles/cell';
 import { strideError } from '../tiles/stride';
-import type { BundleCache } from './bundles';
+import { MissingTile, type BundleCache } from './bundles';
 import type { JobPool } from './jobs';
 import { copyRedChannel } from './red-channel';
 
@@ -67,6 +67,8 @@ export class Tile {
   siy = 0;
   dead = false;
   dem: Float32Array | null = null;
+  /** Grid the `dem` samples belong to. A missing fine tile keeps an ancestor's grid. */
+  demGrid: DemGrid | null = null;
   tex: WebGLTexture | null = null;
   vao: WebGLVertexArrayObject | null = null;
   vbo: WebGLBuffer | null = null;
@@ -138,23 +140,17 @@ export class Tile {
   async load(): Promise<void> {
     this.state = 1;
     try {
-      if (this.L <= IMAGE_LEVELS) {
-        const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
-        const bundle = await this.host.bundles.get(name);
-        this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);
-        const atlas = await this.host.bundles.atlas(bundle);
-        this.bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
-      }
-      const own = this.L <= IMAGE_LEVELS ? this : this.ancestorAtImageLevel();
-      const parentDem = this.L === 0 ? own : (this.L <= IMAGE_LEVELS ? this.parent : this.ancestorAtImageLevel());
-      if (!own.dem || !parentDem?.dem) throw new Error(`dem not ready ${this.key}`);
+      await this.ensureElevation();
+      const grid = this.demGrid;
+      const parentGrid = this.L === 0 ? grid : this.parent?.demGrid ?? null;
+      if (!grid || !parentGrid) throw new Error(`dem not ready ${this.key}`);
       const mesh = await this.host.jobs.geom({
         L: this.L,
         f: this.f,
         x: this.x,
         y: this.y,
-        dem: { L: own.L, x: own.x, y: own.y, data: own.dem },
-        demP: { L: parentDem.L, x: parentDem.x, y: parentDem.y, data: parentDem.dem },
+        dem: grid,
+        demP: parentGrid,
       });
       if (this.dead) return;
       this.upload(mesh);
@@ -170,6 +166,32 @@ export class Tile {
         }
       }, 3000);
     }
+  }
+
+  private async ensureElevation(): Promise<void> {
+    if (this.L <= IMAGE_LEVELS) {
+      const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
+      const bundle = await this.host.bundles.get(name);
+      this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);
+      this.demGrid = { L: this.L, x: this.x, y: this.y, data: this.dem };
+      const atlas = await this.host.bundles.atlas(bundle);
+      this.bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
+      return;
+    }
+    if (this.L <= ELEVATION_LEVELS) {
+      const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
+      try {
+        const bundle = await this.host.bundles.getElevation(name);
+        this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);
+        this.demGrid = { L: this.L, x: this.x, y: this.y, data: this.dem };
+        return;
+      } catch (err) {
+        if (!(err instanceof MissingTile)) throw err;
+      }
+    }
+    const inherited = inheritedElevation(this);
+    this.dem = inherited.data;
+    this.demGrid = inherited;
   }
 
   private upload(mesh: GeomResponse): void {
@@ -262,6 +284,7 @@ export class Tile {
     this.tex = null;
     this.H = null;
     this.dem = null;
+    this.demGrid = null;
     this.bitmap = null;
   }
 
@@ -281,6 +304,15 @@ export class Tile {
     const bot = c + (d - c) * fx;
     return top + (bot - top) * fy;
   }
+}
+
+function inheritedElevation(tile: Tile): DemGrid {
+  let parent = tile.parent;
+  while (parent) {
+    if (parent.demGrid) return parent.demGrid;
+    parent = parent.parent;
+  }
+  throw new Error(`no elevation above ${tile.key}`);
 }
 
 export function groundHeight(roots: readonly Tile[], direction: Vec3): number | null {
