@@ -1,0 +1,324 @@
+/* Sample cube-sphere imagery tiles out of raw uint8 raster planes.
+ *
+ * stdin:
+ *   <east_m> <north_m>
+ *   <nplanes>
+ *   <path> <width> <height> <col0> <row0>     repeated nplanes times
+ *   <ntiles>
+ *   <face> <x> <y>                            repeated ntiles times
+ *
+ * stdout, per tile: one status byte, then 384*384 bytes when status is 1.
+ * Status 0 means at least one sample fell outside the planes.
+ *
+ * Coordinates match pipeline/cube.py. Source pixels are the Kaguya ortho:
+ * longitude -180 + (col+0.5)*PX, latitude 90 - (row+0.5)*PX.
+ */
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define P 384
+#define STEP 16
+#define XSIZE 1474593
+#define PX 0.000244135
+#define M_PER_DEG (2.0 * M_PI * 1737400.0 / 360.0)
+
+static const double FACES[6][3][3] = {
+    {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
+    {{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}},
+    {{-1, 0, 0}, {0, -1, 0}, {0, 0, 1}},
+    {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}},
+    {{0, 0, 1}, {0, 1, 0}, {-1, 0, 0}},
+    {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}},
+};
+
+typedef struct {
+    uint8_t *data;
+    int width, height, col0, row0;
+    size_t bytes;
+} Plane;
+
+static Plane planes[8];
+static int nplanes;
+static double east_m, north_m;
+static int pix[64], ns;
+static int seg0[P], seg1[P];
+static double frac[P];
+
+static void die(const char *msg) {
+    fprintf(stderr, "kaguya_sample: %s\n", msg);
+    exit(1);
+}
+
+static void init_grid(void) {
+    ns = 0;
+    for (int p = 0; p < P; p += STEP) pix[ns++] = p;
+    if (pix[ns - 1] != P - 1) pix[ns++] = P - 1;
+    int s = 0;
+    for (int p = 0; p < P; p++) {
+        while (s + 1 < ns - 1 && pix[s + 1] <= p) s++;
+        seg0[p] = s;
+        seg1[p] = s + 1;
+        frac[p] = (double)(p - pix[s]) / (double)(pix[s + 1] - pix[s]);
+    }
+}
+
+static void lonlat_to_colrow(double lon, double lat, double *col, double *row) {
+    double lat2 = lat + north_m / M_PER_DEG;
+    double lon2 = lon + east_m / (M_PER_DEG * fmax(cos(lat * M_PI / 180.0), 0.05));
+    lon2 = fmod(lon2 + 180.0, 360.0);
+    if (lon2 < 0) lon2 += 360.0;
+    lon2 -= 180.0;
+    *col = (lon2 + 180.0) / PX - 0.5;
+    *row = (90.0 - lat2) / PX - 0.5;
+}
+
+static void st_to_colrow(int face, double s, double t, double *col, double *row) {
+    double a = tan(s * M_PI / 4.0);
+    double b = tan(t * M_PI / 4.0);
+    const double *n = FACES[face][0];
+    const double *r = FACES[face][1];
+    const double *u = FACES[face][2];
+    double dx = n[0] + a * r[0] + b * u[0];
+    double dy = n[1] + a * r[1] + b * u[1];
+    double dz = n[2] + a * r[2] + b * u[2];
+    double inv = 1.0 / sqrt(dx * dx + dy * dy + dz * dz);
+    double lat = asin(fmax(-1.0, fmin(1.0, dz * inv))) * (180.0 / M_PI);
+    double lon = atan2(dy * inv, dx * inv) * (180.0 / M_PI);
+    lonlat_to_colrow(lon, lat, col, row);
+}
+
+static int bbox_hits(double c0, double c1, double r0, double r1) {
+    if (c1 < c0) {
+        double tmp = c0;
+        c0 = c1;
+        c1 = tmp;
+    }
+    if (r1 < r0) {
+        double tmp = r0;
+        r0 = r1;
+        r1 = tmp;
+    }
+    c0 -= 16.0;
+    c1 += 16.0;
+    r0 -= 16.0;
+    r1 += 16.0;
+    for (int i = 0; i < nplanes; i++) {
+        Plane *p = &planes[i];
+        if (r1 < p->row0 || r0 >= p->row0 + p->height) continue;
+        double pc0 = p->col0, pc1 = p->col0 + p->width;
+        if (!(c1 < pc0 || c0 >= pc1)) return 1;
+        if (!(c1 + XSIZE < pc0 || c0 + XSIZE >= pc1)) return 1;
+        if (!(c1 - XSIZE < pc0 || c0 - XSIZE >= pc1)) return 1;
+    }
+    return 0;
+}
+
+static const uint8_t *at(int col, int row) {
+    for (int i = 0; i < nplanes; i++) {
+        Plane *p = &planes[i];
+        if (col < p->col0 || row < p->row0) continue;
+        if (col >= p->col0 + p->width || row >= p->row0 + p->height) continue;
+        return p->data + ((size_t)(row - p->row0) * (size_t)p->width) + (size_t)(col - p->col0);
+    }
+    return NULL;
+}
+
+static double wrap_col(double col) {
+    if (col >= 0 && col < XSIZE) return col;
+    col = fmod(col, XSIZE);
+    if (col < 0) col += XSIZE;
+    return col;
+}
+
+static int sample_bilinear(double col, double row, uint8_t *out) {
+    col = wrap_col(col);
+    int c0 = (int)floor(col);
+    int r0 = (int)floor(row);
+    double fc = col - floor(col);
+    double fr = row - floor(row);
+    int c1 = c0 + 1;
+    int r1 = r0 + 1;
+    if (c0 >= XSIZE) c0 -= XSIZE;
+    if (c1 >= XSIZE) c1 -= XSIZE;
+    const uint8_t *a = at(c0, r0);
+    const uint8_t *b = at(c1, r0);
+    const uint8_t *c = at(c0, r1);
+    const uint8_t *d = at(c1, r1);
+    if (!a || !b || !c || !d) return 0;
+    double v = (double)(*a) + ((double)(*b) - (double)(*a)) * fc;
+    double w = (double)(*c) + ((double)(*d) - (double)(*c)) * fc;
+    v = v + (w - v) * fr;
+    int iv = (int)lrint(v);
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    *out = (uint8_t)iv;
+    return 1;
+}
+
+static int corners_plausible(int face, int x, int y) {
+    double size = 2.0 / 1024.0;
+    double s0 = -1.0 + x * size;
+    double t1 = -1.0 + (y + 1) * size;
+    double t0 = -1.0 + y * size;
+    double cols[4], rows[4];
+    st_to_colrow(face, s0, t1, &cols[0], &rows[0]);
+    st_to_colrow(face, s0 + size, t1, &cols[1], &rows[1]);
+    st_to_colrow(face, s0, t0, &cols[2], &rows[2]);
+    st_to_colrow(face, s0 + size, t0, &cols[3], &rows[3]);
+    double cmin = cols[0], cmax = cols[0], rmin = rows[0], rmax = rows[0];
+    for (int i = 1; i < 4; i++) {
+        if (cols[i] < cmin) cmin = cols[i];
+        if (cols[i] > cmax) cmax = cols[i];
+        if (rows[i] < rmin) rmin = rows[i];
+        if (rows[i] > rmax) rmax = rows[i];
+    }
+    if (cmax - cmin > 8000.0) return 1;
+    return bbox_hits(cmin, cmax, rmin, rmax);
+}
+
+static int emit_tile(int face, int x, int y, uint8_t *out) {
+    if (!corners_plausible(face, x, y)) return 0;
+    double size = 2.0 / 1024.0;
+    double s0 = -1.0 + x * size;
+    double t0 = -1.0 + y * size;
+    const double *n = FACES[face][0];
+    const double *r = FACES[face][1];
+    const double *u = FACES[face][2];
+    double colc[64 * 64], rowc[64 * 64];
+    double aa[64], bb[64];
+    for (int i = 0; i < ns; i++) {
+        double ks = (double)pix[i] / (double)(P - 1);
+        aa[i] = tan((s0 + size * ks) * M_PI / 4.0);
+        bb[i] = tan((t0 + size * (1.0 - ks)) * M_PI / 4.0);
+    }
+    int wrap = 0;
+    double cmin = 1e300, cmax = -1e300, rmin = 1e300, rmax = -1e300;
+    for (int iy = 0; iy < ns; iy++) {
+        for (int ix = 0; ix < ns; ix++) {
+            double dx = n[0] + aa[ix] * r[0] + bb[iy] * u[0];
+            double dy = n[1] + aa[ix] * r[1] + bb[iy] * u[1];
+            double dz = n[2] + aa[ix] * r[2] + bb[iy] * u[2];
+            double inv = 1.0 / sqrt(dx * dx + dy * dy + dz * dz);
+            double lat = asin(fmax(-1.0, fmin(1.0, dz * inv))) * (180.0 / M_PI);
+            double lon = atan2(dy * inv, dx * inv) * (180.0 / M_PI);
+            double col, row;
+            lonlat_to_colrow(lon, lat, &col, &row);
+            colc[iy * ns + ix] = col;
+            rowc[iy * ns + ix] = row;
+            if (col < cmin) cmin = col;
+            if (col > cmax) cmax = col;
+            if (row < rmin) rmin = row;
+            if (row > rmax) rmax = row;
+            if (ix > 0 && fabs(col - colc[iy * ns + ix - 1]) > 2500.0) wrap = 1;
+            if (iy > 0 && fabs(col - colc[(iy - 1) * ns + ix]) > 2500.0) wrap = 1;
+        }
+    }
+    if (!wrap && !bbox_hits(cmin - 4.0, cmax + 4.0, rmin - 4.0, rmax + 4.0)) return 0;
+    if (!wrap && cmin > 1.0 && cmax < XSIZE - 3.0) {
+        for (int i = 0; i < nplanes; i++) {
+            Plane *p = &planes[i];
+            if (cmin - 2.0 < p->col0 || cmax + 2.0 >= p->col0 + p->width) continue;
+            if (rmin - 2.0 < p->row0 || rmax + 2.0 >= p->row0 + p->height) continue;
+            const uint8_t *base = p->data;
+            int stride = p->width;
+            double coff = -(double)p->col0;
+            double roff = -(double)p->row0;
+            for (int ypix = 0; ypix < P; ypix++) {
+                int rs = seg0[ypix], rt = seg1[ypix];
+                double fy = frac[ypix];
+                uint8_t *dst = out + ypix * P;
+                for (int xpix = 0; xpix < P; xpix++) {
+                    int cs = seg0[xpix], ct = seg1[xpix];
+                    double fx = frac[xpix];
+                    double a = colc[rs * ns + cs] * (1.0 - fx) + colc[rs * ns + ct] * fx;
+                    double b = colc[rt * ns + cs] * (1.0 - fx) + colc[rt * ns + ct] * fx;
+                    double col = (a * (1.0 - fy) + b * fy) + coff;
+                    a = rowc[rs * ns + cs] * (1.0 - fx) + rowc[rs * ns + ct] * fx;
+                    b = rowc[rt * ns + cs] * (1.0 - fx) + rowc[rt * ns + ct] * fx;
+                    double row = (a * (1.0 - fy) + b * fy) + roff;
+                    int c0 = (int)col;
+                    int r0 = (int)row;
+                    double fc = col - c0;
+                    double fr = row - r0;
+                    const uint8_t *p0 = base + (size_t)r0 * stride + c0;
+                    const uint8_t *p1 = p0 + stride;
+                    double v = p0[0] + (p0[1] - p0[0]) * fc;
+                    double w = p1[0] + (p1[1] - p1[0]) * fc;
+                    int iv = (int)lrint(v + (w - v) * fr);
+                    dst[xpix] = (uint8_t)iv;
+                }
+            }
+            return 1;
+        }
+    }
+    for (int ypix = 0; ypix < P; ypix++) {
+        int r0 = seg0[ypix], r1 = seg1[ypix];
+        double fy = frac[ypix];
+        for (int xpix = 0; xpix < P; xpix++) {
+            double col, row;
+            if (wrap) {
+                double ks = (double)xpix / (double)(P - 1);
+                double kt = (double)ypix / (double)(P - 1);
+                st_to_colrow(face, s0 + size * ks, t0 + size * (1.0 - kt), &col, &row);
+            } else {
+                int c0 = seg0[xpix], c1 = seg1[xpix];
+                double fx = frac[xpix];
+                double a = colc[r0 * ns + c0] * (1.0 - fx) + colc[r0 * ns + c1] * fx;
+                double b = colc[r1 * ns + c0] * (1.0 - fx) + colc[r1 * ns + c1] * fx;
+                col = a * (1.0 - fy) + b * fy;
+                a = rowc[r0 * ns + c0] * (1.0 - fx) + rowc[r0 * ns + c1] * fx;
+                b = rowc[r1 * ns + c0] * (1.0 - fx) + rowc[r1 * ns + c1] * fx;
+                row = a * (1.0 - fy) + b * fy;
+            }
+            if (!sample_bilinear(col, row, &out[ypix * P + xpix])) return 0;
+        }
+    }
+    return 1;
+}
+
+static void map_plane(const char *path, int width, int height, int col0, int row0) {
+    if (nplanes >= 8) die("too many planes");
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die(path);
+    size_t bytes = (size_t)width * (size_t)height;
+    uint8_t *data = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) die("mmap");
+    planes[nplanes++] = (Plane){data, width, height, col0, row0, bytes};
+}
+
+int main(void) {
+    init_grid();
+    char path[1024];
+    if (scanf("%lf %lf", &east_m, &north_m) != 2) die("shift");
+    int np = 0;
+    if (scanf("%d", &np) != 1) die("nplanes");
+    for (int i = 0; i < np; i++) {
+        int width, height, col0, row0;
+        if (scanf("%1023s %d %d %d %d", path, &width, &height, &col0, &row0) != 5) die("plane");
+        map_plane(path, width, height, col0, row0);
+    }
+    int ntiles = 0;
+    if (scanf("%d", &ntiles) != 1) die("ntiles");
+    uint8_t *tile = malloc((size_t)P * P);
+    if (!tile) die("oom");
+    for (int i = 0; i < ntiles; i++) {
+        int face, x, y;
+        if (scanf("%d %d %d", &face, &x, &y) != 3) die("tile");
+        if (face < 0 || face > 5) die("face");
+        int ok = emit_tile(face, x, y, tile);
+        uint8_t status = ok ? 1 : 0;
+        if (fwrite(&status, 1, 1, stdout) != 1) die("write");
+        if (ok && fwrite(tile, 1, (size_t)P * P, stdout) != (size_t)P * P) die("write");
+    }
+    free(tile);
+    for (int i = 0; i < nplanes; i++) munmap(planes[i].data, planes[i].bytes);
+    return 0;
+}

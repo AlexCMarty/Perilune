@@ -1,4 +1,4 @@
-import { ELEVATION_LEVELS, FACE_ARC_M, IMAGE_LEVELS, IMAGE_TILE_PX, MESH_SIDE, MOON_RADIUS_M, type Vec3 } from '../geo/constants';
+import { ELEVATION_LEVELS, FACE_ARC_M, IMAGE_LEVELS, IMAGE_TILE_PX, MESH_SIDE, MOON_RADIUS_M, PACKED_IMAGE_LEVELS, type Vec3 } from '../geo/constants';
 import { dirST, faceOf } from '../geo/cube';
 import { len, scl, sub } from '../geo/vec';
 import { demFromAtlas, type DemGrid } from '../terrain/dem';
@@ -128,19 +128,18 @@ export class Tile {
     return err;
   }
 
-  ancestorAtImageLevel(): Tile {
-    let tile: Tile = this;
-    while (tile.L > IMAGE_LEVELS) {
-      if (!tile.parent) throw new Error(`tile ${tile.key} has no parent`);
-      tile = tile.parent;
-    }
-    return tile;
+  /** Nearest loaded imagery, walking from this tile toward the root. */
+  imageryAnchor(): Tile {
+    let tile: Tile | null = this;
+    while (tile && !tile.tex) tile = tile.parent;
+    return tile ?? this;
   }
 
   async load(): Promise<void> {
     this.state = 1;
     try {
       await this.ensureElevation();
+      await this.ensureImagery();
       const grid = this.demGrid;
       const parentGrid = this.L === 0 ? grid : this.parent?.demGrid ?? null;
       if (!grid || !parentGrid) throw new Error(`dem not ready ${this.key}`);
@@ -168,8 +167,20 @@ export class Tile {
     }
   }
 
+  private async ensureImagery(): Promise<void> {
+    if (this.L <= PACKED_IMAGE_LEVELS || this.L > IMAGE_LEVELS || this.bitmap) return;
+    const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
+    try {
+      const bundle = await this.host.bundles.getImagery(name);
+      const atlas = await this.host.bundles.atlas(bundle);
+      this.bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
+    } catch (err) {
+      if (!(err instanceof MissingTile)) throw err;
+    }
+  }
+
   private async ensureElevation(): Promise<void> {
-    if (this.L <= IMAGE_LEVELS) {
+    if (this.L <= PACKED_IMAGE_LEVELS) {
       const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
       const bundle = await this.host.bundles.get(name);
       this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);

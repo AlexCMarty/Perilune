@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Upload elevation atlases to the public R2 bucket.
 
-Reads `$PERILUNE_BUILD/out/t/d` and `e` and PUTs each PNG to
-`t/{d|e}/{name}.png` on the bucket named by PERILUNE_R2_BUCKET
-(default `perilune-tiles`).
+Reads `$PERILUNE_BUILD/out/t`. Elevation PNGs in `d` and `e`, and Kaguya
+imagery WebPs in `d`, `e`, `f`, and `g`, are PUT to the same key on the
+bucket named by PERILUNE_R2_BUCKET (default `perilune-tiles`).
 
 Requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Re-running skips a
 key whose local size matches the ledger at `$PERILUNE_BUILD/out/r2-ledger.json`.
@@ -31,12 +31,12 @@ FREE_CLASS_B = 10_000_000
 
 def objects(root):
     found = []
-    for folder in ('d', 'e'):
+    for folder, exts in (('d', ('.png', '.webp')), ('e', ('.png', '.webp')), ('f', ('.webp',)), ('g', ('.webp',))):
         directory = os.path.join(root, folder)
         if not os.path.isdir(directory):
             continue
         for name in sorted(os.listdir(directory)):
-            if not name.endswith('.png'):
+            if not name.endswith(exts):
                 continue
             path = os.path.join(directory, name)
             found.append((path, f't/{folder}/{name}', os.path.getsize(path)))
@@ -49,7 +49,7 @@ def put(token, account, path, key):
     url = f'https://api.cloudflare.com/client/v4/accounts/{account}/r2/buckets/{BUCKET}/objects/{key}'
     request = urllib.request.Request(url, data=body, method='PUT', headers={
         'Authorization': f'Bearer {token}',
-        'Content-Type': 'image/png',
+        'Content-Type': 'image/webp' if key.endswith('.webp') else 'image/png',
     })
     with urllib.request.urlopen(request, timeout=120) as response:
         status = response.status

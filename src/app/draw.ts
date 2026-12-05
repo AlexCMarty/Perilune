@@ -343,7 +343,7 @@ function drawScene(
   if (flags & 32) gl.enable(gl.RASTERIZER_DISCARD);
   for (const tile of session.drawList) {
     if (!tile.vao) continue;
-    const anchor = tile.L > IMAGE_LEVELS ? tile.ancestorAtImageLevel() : tile;
+    const anchor = tile.imageryAnchor();
     if (!anchor.tex) continue;
     gl.bindTexture(gl.TEXTURE_2D, anchor.tex);
     const parent = tile.L > 0 && tile.L <= IMAGE_LEVELS && tile.parent?.tex ? tile.parent : null;
@@ -354,7 +354,7 @@ function drawScene(
       const uv = parentImageryUv(tile.x, tile.y);
       gl.uniform4f(uniform(program, 'uUVxP'), uv[0], uv[1], uv[2], uv[3]);
     }
-    const uv = imageryUv(tile.L, tile.x, tile.y, anchor.x, anchor.y);
+    const uv = imageryUv(tile.L, tile.x, tile.y, anchor.L, anchor.x, anchor.y);
     gl.uniform4f(uniform(program, 'uUVx'), uv[0], uv[1], uv[2], uv[3]);
     if (tile.L > IMAGE_LEVELS) gl.uniform4f(uniform(program, 'uUVxP'), uv[0], uv[1], uv[2], uv[3]);
     else if (!parent) gl.uniform4f(uniform(program, 'uUVxP'), 1, 1, 0, 0);
