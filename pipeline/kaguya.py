@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+"""Retile the Kaguya TC ortho mosaic into imagery levels 7–10.
+
+The source is the USGS/JAXA 4096 px/degree ortho (simulated overhead sun). It is
+read as JPEG2000 tiles over HTTP, so the 195 GB file is never stored whole.
+Each cube tile is WebP-packed 8×8, the same layout as level 6. Pixels that are
+0 in the ortho are filled from the packed WAC atlases in `t/c`.
+
+    python3 kaguya.py --self-test
+    python3 kaguya.py --measure tile.j2k tx ty lat lon
+    python3 kaguya.py                 # stream into $PERILUNE_BUILD/out/t
+
+A measured east/north shift, in metres, is read from
+`$PERILUNE_BUILD/out/kaguya-shift.json` when that file exists. Positive east
+means the ortho sits east of SLDEM, so sampling looks that far to the east.
+Re-running skips level-10 atlases that are already on disk.
+"""
+import os
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cube import FACES, P_IMG
+from sample import BUILD
+from tiler import assemble, smooth_decimate
+
+URL = 'https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Lunar_Kaguya_TC_Ortho_Global_4096ppd_v02.jp2'
+CODESTREAM = 4933
+PX = 0.000244135
+XSIZE, YSIZE = 1474593, 737297
+TILE_W, TILE_H = 20000, 204800
+NX = (XSIZE + TILE_W - 1) // TILE_W
+NY = (YSIZE + TILE_H - 1) // TILE_H
+M_PER_DEG = 2 * np.pi * 1737400.0 / 360.0
+FINE = 10
+COARSE = 7
+FOLDERS = {7: 'd', 8: 'e', 9: 'f', 10: 'g'}
+N_BUNDLE = 128  # level-10 bundles along one face edge
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WAC_DIR = os.path.join(ROOT, 't', 'c')
+HERE = os.path.dirname(os.path.abspath(__file__))
+STRIP_ROWS = 32768
+VERT = 1024
+HANG = 8192
+CAP_ROWS = 3400
+WEBP_Q = 85
+
+
+def binary(name, source, link):
+    path = os.path.join(BUILD, name)
+    src = os.path.join(HERE, source)
+    if not os.path.isfile(path) or os.path.getmtime(src) > os.path.getmtime(path):
+        subprocess.check_call(['cc', '-O2', '-o', path, src, *link])
+    return path
+
+
+def openjpeg_root():
+    root = os.environ.get('OPENJPEG_ROOT', '/tmp/openjpeg')
+    lib = os.path.join(root, 'build', 'bin', 'libopenjp2.a')
+    headers = [
+        os.path.join(root, 'build', 'src', 'lib', 'openjp2'),
+        os.path.join(root, 'src', 'lib', 'openjp2'),
+    ]
+    if os.path.isfile(lib) and all(os.path.isdir(path) for path in headers):
+        return lib, headers
+    return None
+
+
+def strip_bin():
+    """OpenJPEG 2.5.4, statically linked. The system 2.5.0 library cannot read these tiles."""
+    found = openjpeg_root()
+    if found is None:
+        raise SystemExit(
+            'OpenJPEG 2.5.4 static library not found. Set OPENJPEG_ROOT to a 2.5.4 build, '
+            'or leave it at /tmp/openjpeg. The distro 2.5.0 library mis-parses this mosaic.'
+        )
+    lib, headers = found
+    path = os.path.join(BUILD, 'kaguya_strip')
+    src = os.path.join(HERE, 'kaguya_strip.c')
+    if (not os.path.isfile(path) or os.path.getmtime(src) > os.path.getmtime(path)
+            or os.path.getmtime(lib) > os.path.getmtime(path)):
+        include = [f'-I{header}' for header in headers]
+        subprocess.check_call(['cc', '-O2', *include, '-o', path, src, lib, '-lm', '-lpthread'])
+    return path
+
+
+def grok_launch():
+    """Grok reads the same tiles about three times faster and agrees to 1 DN."""
+    candidates = []
+    if os.environ.get('GRK_DECOMPRESS'):
+        candidates.append(os.environ['GRK_DECOMPRESS'])
+    candidates.append(os.path.join(BUILD, 'grok', 'grk_decompress'))
+    exe = next((item for item in candidates if os.path.isfile(item)), None)
+    if exe is None:
+        return None
+    env = os.environ.copy()
+    libdirs = [os.path.dirname(exe), os.path.join(BUILD, 'grok')]
+    env['LD_LIBRARY_PATH'] = ':'.join(libdirs) + ':' + env.get('LD_LIBRARY_PATH', '')
+    return exe, env
+
+
+def sample_bin():
+    return binary('kaguya_sample', 'kaguya_sample.c', ['-lm'])
+
+
+def shift_path():
+    return os.path.join(BUILD, 'out', 'kaguya-shift.json')
+
+
+def load_shift():
+    path = shift_path()
+    if not os.path.isfile(path):
+        return 0.0, 0.0
+    import json
+    with open(path) as handle:
+        body = json.load(handle)
+    return float(body['east_m']), float(body['north_m'])
+
+
+def save_shift(east_m, north_m, note):
+    import json
+    os.makedirs(os.path.dirname(shift_path()), exist_ok=True)
+    with open(shift_path(), 'w') as handle:
+        json.dump({'east_m': east_m, 'north_m': north_m, 'note': note}, handle, indent=2)
+        handle.write('\n')
+
+
+def patch_siz(header, x0, y0, width, height):
+    """Keep the tile's place on the mosaic canvas.
+
+    Precincts in this file are aligned to the full-image grid. A standalone
+    codestream whose origin is (0, 0) parses every packet header wrong, so the
+    offsets stay at the tile's real column and row.
+    """
+    header = bytearray(header)
+    base = 8
+    for value, off in (
+        (x0 + width, 0), (y0 + height, 4), (x0, 8), (y0, 12),
+        (width, 16), (height, 20), (x0, 24), (y0, 28),
+    ):
+        header[base + off:base + off + 4] = int(value).to_bytes(4, 'big')
+    return bytes(header)
+
+
+class Stream:
+    def __init__(self, url):
+        self.proc = subprocess.Popen(
+            ['curl', '-fL', '--retry', '8', '--retry-all-errors', '-s', url],
+            stdout=subprocess.PIPE,
+        )
+        self.blob = bytearray()
+        self.total = 0
+
+    def pull(self, n):
+        while len(self.blob) < n:
+            chunk = self.proc.stdout.read(8 << 20)
+            if not chunk:
+                raise EOFError(f'stream ended at {self.total}')
+            self.blob.extend(chunk)
+            self.total += len(chunk)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+
+
+def main_header(stream):
+    stream.pull(CODESTREAM + 2)
+    del stream.blob[:CODESTREAM]
+    if bytes(stream.blob[:2]) != b'\xff\x4f':
+        raise RuntimeError(f'expected SOC, got {bytes(stream.blob[:4]).hex()}')
+    p = 2
+    while True:
+        stream.pull(p + 4)
+        if stream.blob[p] != 0xFF:
+            raise RuntimeError('codestream sync lost')
+        if stream.blob[p + 1] == 0x90:
+            header = bytes(stream.blob[:p])
+            del stream.blob[:p]
+            return header
+        length = int.from_bytes(stream.blob[p + 2:p + 4], 'big')
+        p += 2 + length
+
+
+def iter_tiles(url, work):
+    """Yield (index, tx, ty, width, height, path) for every JPEG2000 tile."""
+    os.makedirs(work, exist_ok=True)
+    stream = Stream(url)
+    try:
+        header = main_header(stream)
+        parts = bytearray()
+        current = -1
+
+        def emit(index):
+            if index < 0 or not parts:
+                return None
+            tx, ty = index % NX, index // NX
+            x0, y0 = tx * TILE_W, ty * TILE_H
+            width = min(TILE_W, XSIZE - x0)
+            height = min(TILE_H, YSIZE - y0)
+            path = os.path.join(work, f'tile-{index}.j2k')
+            with open(path, 'wb') as handle:
+                handle.write(patch_siz(header, x0, y0, width, height))
+                handle.write(parts)
+                handle.write(b'\xff\xd9')
+            return index, tx, ty, width, height, path
+
+        while True:
+            try:
+                stream.pull(2)
+            except EOFError:
+                break
+            if bytes(stream.blob[:2]) == b'\xff\xd9':
+                break
+            stream.pull(12)
+            if bytes(stream.blob[:2]) != b'\xff\x90':
+                raise RuntimeError(f'expected SOT {bytes(stream.blob[:4]).hex()}')
+            isot = int.from_bytes(stream.blob[4:6], 'big')
+            psot = int.from_bytes(stream.blob[6:10], 'big')
+            if psot < 12:
+                raise RuntimeError(f'tile {isot} has psot {psot}')
+            stream.pull(psot)
+            if isot != current and current >= 0:
+                yielded = emit(current)
+                if yielded:
+                    yield yielded
+                parts = bytearray()
+            current = isot
+            part = bytearray(stream.blob[:psot])
+            del stream.blob[:psot]
+            part[4:6] = b'\x00\x00'
+            parts += part
+        yielded = emit(current)
+        if yielded:
+            yield yielded
+    finally:
+        stream.close()
+
+
+def read_exact(handle, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = handle.read(n - len(buf))
+        if not chunk:
+            raise EOFError(f'short read, have {len(buf)} of {n}')
+        buf += chunk
+    return bytes(buf)
+
+
+def decode_rows(j2k, width, y0, y1, x0=0, y_origin=0):
+    """Decode tile-local rows y0:y1. x0 and y_origin are the canvas offset in the SIZ marker."""
+    expect = (y1 - y0) * width
+    grok = grok_launch()
+    if grok is not None:
+        exe, env = grok
+        proc = subprocess.run(
+            [exe, '-H', '4', '-i', j2k, '-d', f'0,{y0},{width},{y1}', '--out-fmt', 'raw'],
+            check=False, capture_output=True, env=env,
+        )
+        raw = proc.stdout
+        if proc.returncode != 0 or len(raw) != expect:
+            detail = proc.stderr.decode(errors='replace')[:300]
+            raise RuntimeError(f'grok strip {y0}:{y1} returned {len(raw)} bytes ({detail})')
+    else:
+        raw = subprocess.check_output(
+            [strip_bin(), j2k, str(y_origin + y0), str(y_origin + y1), str(x0), str(x0 + width)],
+            stderr=subprocess.DEVNULL,
+        )
+        if len(raw) != expect:
+            raise RuntimeError(f'strip {y0}:{y1} returned {len(raw)} bytes, expected {expect}')
+    return np.frombuffer(raw, np.uint8).reshape(y1 - y0, width)
+
+
+def decode_raw(j2k, width, height, raw_path, x0=0, y_origin=0):
+    step = 65536 if grok_launch() is not None else 32768
+    mm = np.memmap(raw_path, dtype=np.uint8, mode='w+', shape=(height, width))
+    y = 0
+    while y < height:
+        y1 = min(height, y + step)
+        mm[y:y1] = decode_rows(j2k, width, y, y1, x0, y_origin)
+        y = y1
+    mm.flush()
+    del mm
+
+
+def sample_batch(planes, tiles, east, north):
+    if not tiles:
+        return
+    proc = subprocess.Popen(
+        [sample_bin()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    lines = [f'{east:.6f} {north:.6f}', str(len(planes))]
+    for plane in planes:
+        lines.append(f"{plane['path']} {plane['width']} {plane['height']} {plane['col0']} {plane['row0']}")
+    lines.append(str(len(tiles)))
+    for face, x, y in tiles:
+        lines.append(f'{face} {x} {y}')
+    proc.stdin.write(('\n'.join(lines) + '\n').encode())
+    proc.stdin.close()
+    # Stderr is drained off the read loop. Closing the generator early (the caller
+    # raised) used to block on stderr while the sampler still filled stdout.
+    err_box = []
+
+    def drain():
+        err_box.append(proc.stderr.read())
+
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    try:
+        for tile in tiles:
+            status = read_exact(proc.stdout, 1)
+            if status == b'\x01':
+                buf = read_exact(proc.stdout, P_IMG * P_IMG)
+                yield tile, np.frombuffer(buf, np.uint8).reshape(P_IMG, P_IMG).copy()
+            elif status != b'\x00':
+                raise RuntimeError(f'bad sampler status {status!r}')
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    finally:
+        drainer.join(timeout=30)
+        if proc.poll() is None:
+            proc.kill()
+        rc = proc.wait()
+    err = b''.join(err_box)
+    if rc not in (0, -9):
+        raise RuntimeError(f'sampler exit {rc}: {err.decode(errors="replace")[:400]}')
+
+
+def candidates(col0, row0, width, height, done):
+    nx = max(16, width // 500)
+    ny = max(16, height // 500)
+    cols = np.linspace(col0, col0 + width - 1, nx)
+    rows = np.linspace(row0, row0 + height - 1, ny)
+    cc, rr = np.meshgrid(cols, rows)
+    lon = -180.0 + (cc + 0.5) * PX
+    lat = 90.0 - (rr + 0.5) * PX
+    lat_r = np.radians(lat)
+    lon_r = np.radians(lon)
+    direction = np.stack((np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)), axis=-1)
+    dots = np.stack([direction @ face[0] for face in FACES], axis=-1)
+    best = np.argmax(dots, axis=-1)
+    found = []
+    n = 1 << FINE
+    for face, basis in enumerate(FACES):
+        mask = best == face
+        if not np.any(mask):
+            continue
+        along = dots[..., face][mask]
+        picked = direction[mask]
+        s = np.arctan(picked @ basis[1] / along) / (np.pi / 4)
+        t = np.arctan(picked @ basis[2] / along) / (np.pi / 4)
+        x0 = max(0, int(np.floor((s.min() + 1) / 2 * n)) - 3)
+        x1 = min(n, int(np.ceil((s.max() + 1) / 2 * n)) + 4)
+        y0 = max(0, int(np.floor((t.min() + 1) / 2 * n)) - 3)
+        y1 = min(n, int(np.ceil((t.max() + 1) / 2 * n)) + 4)
+        # done is indexed [face, x, y], so argwhere's columns are (x offset, y offset).
+        hole = np.argwhere(done[face, x0:x1, y0:y1] == 0)
+        for dx, dy in hole.tolist():
+            x, y = x0 + dx, y0 + dy
+            if not (0 <= x < n and 0 <= y < n):
+                raise RuntimeError(f'candidate {face},{x},{y} is outside the level-{FINE} grid')
+            found.append((face, x, y))
+    return found
+
+
+_wac = {}
+
+
+def wac_atlas(face, bx, by):
+    key = (face, bx, by)
+    image = _wac.get(key)
+    if image is None:
+        if len(_wac) > 8:
+            _wac.pop(next(iter(_wac)))
+        path = os.path.join(WAC_DIR, f'{face}_{bx}_{by}.webp')
+        image = np.asarray(Image.open(path).convert('L'))
+        _wac[key] = image
+    return image
+
+
+def wac_fill(img, face, x, y):
+    """Replace exact-0 ortho pixels with the level-6 WAC atlas at the same cube location."""
+    if int(img.min()) != 0:
+        return img
+    gap = img == 0
+    size = 2.0 / (1 << FINE)
+    s0 = -1.0 + x * size
+    t0 = -1.0 + y * size
+    k = np.arange(P_IMG, dtype=np.float64) / (P_IMG - 1)
+    s = np.broadcast_to(s0 + size * k, (P_IMG, P_IMG))
+    t = np.broadcast_to((t0 + size * (1.0 - k))[:, None], (P_IMG, P_IMG))
+    cell = 2.0 / 64.0
+    ix = np.clip(np.floor((s + 1.0) / cell).astype(np.int32), 0, 63)
+    iy = np.clip(np.floor((t + 1.0) / cell).astype(np.int32), 0, 63)
+    col = np.clip((s - (-1.0 + ix * cell)) / cell * (P_IMG - 1), 0, P_IMG - 1)
+    row = np.clip((1.0 - (t - (-1.0 + iy * cell)) / cell) * (P_IMG - 1), 0, P_IMG - 1)
+    out = img.copy()
+    bundles = np.unique(np.stack(((ix >> 3)[gap], (iy >> 3)[gap]), axis=1), axis=0)
+    for bx, by in bundles.tolist():
+        atlas = wac_atlas(face, bx, by)
+        sel = gap & ((ix >> 3) == bx) & ((iy >> 3) == by)
+        cx = ix[sel] & 7
+        cy = 7 - (iy[sel] & 7)
+        base_r = cy * P_IMG
+        base_c = cx * P_IMG
+        c = col[sel]
+        r = row[sel]
+        c0 = np.floor(c).astype(np.int32)
+        r0 = np.floor(r).astype(np.int32)
+        c1 = np.minimum(c0 + 1, P_IMG - 1)
+        r1 = np.minimum(r0 + 1, P_IMG - 1)
+        fc = (c - c0).astype(np.float32)
+        fr = (r - r0).astype(np.float32)
+        a = atlas[base_r + r0, base_c + c0].astype(np.float32)
+        b = atlas[base_r + r0, base_c + c1].astype(np.float32)
+        c_ = atlas[base_r + r1, base_c + c0].astype(np.float32)
+        d = atlas[base_r + r1, base_c + c1].astype(np.float32)
+        sample = a + (b - a) * fc
+        sample = sample + (c_ + (d - c_) * fc - sample) * fr
+        out[sel] = np.clip(np.rint(sample), 0, 255).astype(np.uint8)
+    return out
+
+
+def write_webp(path, raw, width, height):
+    image = Image.frombytes('L', (width, height), raw)
+    tmp = path + '.part'
+    image.save(tmp, 'WEBP', quality=WEBP_Q, method=0)
+    os.replace(tmp, path)
+    return os.path.getsize(path)
+
+
+class Packer:
+    def __init__(self, out, decimate):
+        self.out = out
+        self.decimate = decimate
+        self.atlases = {}
+        self.tiles = {}
+        self.bytes = {face: 0 for face in range(6)}
+        self.counts = {face: {level: 0 for level in range(COARSE, FINE + 1)} for face in range(6)}
+        self.pending = []
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        for folder in FOLDERS.values():
+            os.makedirs(os.path.join(out, folder), exist_ok=True)
+
+    def close(self):
+        self.poll()
+        self.pool.shutdown(wait=True)
+        self.poll()
+
+    def poll(self):
+        still = []
+        for face, level, fut in self.pending:
+            if not fut.done():
+                still.append((face, level, fut))
+                continue
+            size = fut.result()
+            self.bytes[face] += size
+            self.counts[face][level] += 1
+            if level == FINE and self.counts[face][FINE] == N_BUNDLE * N_BUNDLE:
+                print(f'FACE {face} level-10 atlases complete  {self.bytes[face] / 1e9:.2f} GB', flush=True)
+        self.pending = still
+
+    def add(self, face, x, y, img):
+        self._add(FINE, face, x, y, img)
+        if len(self.pending) > 8:
+            self.poll()
+
+    def _add(self, level, face, x, y, img):
+        bx, by = x >> 3, y >> 3
+        cx, cy = x & 7, 7 - (y & 7)
+        key = (level, face, bx, by)
+        slot = self.atlases.get(key)
+        if slot is None:
+            slot = {'img': np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8), 'n': 0}
+            self.atlases[key] = slot
+        slot['img'][cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
+        slot['n'] += 1
+        if self.decimate and level > COARSE:
+            self.tiles[(level, face, x, y)] = img
+            self._decimate(level, face, x, y)
+        if slot['n'] == 64:
+            path = os.path.join(self.out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
+            fut = self.pool.submit(write_webp, path, slot['img'].tobytes(), 8 * P_IMG, 8 * P_IMG)
+            self.pending.append((face, level, fut))
+            del self.atlases[key]
+            if self.counts[face][FINE] == 0 or slot['n'] == 64:
+                done = sum(self.counts[f][FINE] for f in range(6)) + sum(1 for f, lv, _ in self.pending if lv == FINE)
+                if done % 256 == 0:
+                    print(f'  queued level-10 bundles ~{done}  open atlases {len(self.atlases)}', flush=True)
+
+    def _decimate(self, level, face, x, y):
+        px, py = x >> 1, y >> 1
+        children = {}
+        for j in (0, 1):
+            for i in (0, 1):
+                child = self.tiles.get((level, face, (px << 1) + i, (py << 1) + j))
+                if child is None:
+                    return
+                children[(i, j)] = child.astype(np.float32)
+        coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
+        for j in (0, 1):
+            for i in (0, 1):
+                self.tiles.pop((level, face, (px << 1) + i, (py << 1) + j), None)
+        self._add(level - 1, face, px, py, coarse)
+
+
+def load_done(out):
+    done = np.zeros((6, 1 << FINE, 1 << FINE), np.uint8)
+    folder = os.path.join(out, FOLDERS[FINE])
+    bundles = 0
+    if os.path.isdir(folder):
+        for name in os.listdir(folder):
+            if not name.endswith('.webp'):
+                continue
+            face_s, bx_s, by_s = name[:-5].split('_')
+            face, bx, by = int(face_s), int(bx_s), int(by_s)
+            done[face, bx * 8:(bx + 1) * 8, by * 8:(by + 1) * 8] = 1
+            bundles += 1
+    return done, bundles
+
+
+def tile_from_atlas(atlas, x, y):
+    cx, cy = x & 7, 7 - (y & 7)
+    return atlas[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG]
+
+
+def rebuild_coarser(out):
+    """Fill any missing coarser imagery atlas from the level above it."""
+    cache = {}
+
+    def atlas(level, face, bx, by):
+        key = (level, face, bx, by)
+        image = cache.get(key)
+        if image is None:
+            path = os.path.join(out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
+            image = np.asarray(Image.open(path).convert('L'))
+            cache[key] = image
+            if len(cache) > 8:
+                cache.pop(next(iter(cache)))
+        return image
+
+    for level in (FINE - 1, FINE - 2, COARSE):
+        child = level + 1
+        folder = os.path.join(out, FOLDERS[level])
+        os.makedirs(folder, exist_ok=True)
+        child_dir = os.path.join(out, FOLDERS[child])
+        have = set()
+        if os.path.isdir(child_dir):
+            for name in os.listdir(child_dir):
+                if name.endswith('.webp'):
+                    face_s, bx_s, by_s = name[:-5].split('_')
+                    have.add((int(face_s), int(bx_s), int(by_s)))
+        written = 0
+        n = 1 << (level - 3)
+        for face in range(6):
+            for by in range(n):
+                for bx in range(n):
+                    path = os.path.join(folder, f'{face}_{bx}_{by}.webp')
+                    if os.path.isfile(path):
+                        continue
+                    kids = [(face, bx * 2 + i, by * 2 + j) for j in (0, 1) for i in (0, 1)]
+                    if any(kid not in have for kid in kids):
+                        continue
+                    img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
+                    for py in range(8):
+                        for px in range(8):
+                            x, y = bx * 8 + px, by * 8 + py
+                            children = {}
+                            for j in (0, 1):
+                                for i in (0, 1):
+                                    cx, cy = (x << 1) + i, (y << 1) + j
+                                    children[(i, j)] = tile_from_atlas(atlas(child, face, cx >> 3, cy >> 3), cx, cy).astype(np.float32)
+                            coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
+                            cell_x, cell_y = px, 7 - py
+                            img[cell_y * P_IMG:(cell_y + 1) * P_IMG, cell_x * P_IMG:(cell_x + 1) * P_IMG] = coarse
+                    write_webp(path, img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+                    written += 1
+        print(f'rebuilt {written} level-{level} atlases', flush=True)
+
+
+class Window:
+    """Sliding source window: a few JPEG2000 tiles, a vertical overlap, and the antimeridian wrap."""
+
+    def __init__(self, work):
+        self.work = work
+        os.makedirs(work, exist_ok=True)
+        self.tiles = []
+        self.extra = []
+        self.top_path = os.path.join(work, 'top.raw')
+        self.next_path = os.path.join(work, 'next.raw')
+        self.wrap_path = os.path.join(work, 'wrap.raw')
+        self.cap_n = os.path.join(work, 'cap-north.raw')
+        self.cap_s = os.path.join(work, 'cap-south.raw')
+        self.next_mm = None
+        self.capn_mm = None
+        self.caps_mm = None
+
+    def planes(self):
+        return self.tiles + self.extra
+
+    def add(self, tx, ty, width, height, raw_path):
+        col0 = tx * TILE_W
+        row0 = ty * TILE_H
+        mm = np.memmap(raw_path, dtype=np.uint8, mode='r', shape=(height, width))
+        if tx == 0:
+            wrap = np.memmap(self.wrap_path, dtype=np.uint8, mode='w+', shape=(height, HANG))
+            wrap[:] = mm[:, :HANG]
+            wrap.flush()
+            del wrap
+            self.extra = [plane for plane in self.extra if plane['kind'] != 'wrap']
+            self.extra.append({
+                'kind': 'wrap', 'path': self.wrap_path, 'width': HANG, 'height': height,
+                'col0': XSIZE, 'row0': row0,
+            })
+        if self.next_mm is None:
+            self.next_mm = np.memmap(self.next_path, dtype=np.uint8, mode='w+', shape=(VERT, XSIZE))
+        self.next_mm[:, col0:col0 + width] = mm[height - VERT:height]
+        if ty == 0:
+            if self.capn_mm is None:
+                self.capn_mm = np.memmap(self.cap_n, dtype=np.uint8, mode='w+', shape=(CAP_ROWS, XSIZE))
+            self.capn_mm[:, col0:col0 + width] = mm[:CAP_ROWS]
+        if ty == NY - 1:
+            if self.caps_mm is None:
+                self.caps_mm = np.memmap(self.cap_s, dtype=np.uint8, mode='w+', shape=(CAP_ROWS, XSIZE))
+            self.caps_mm[:, col0:col0 + width] = mm[height - CAP_ROWS:height]
+        del mm
+        self.tiles.append({
+            'kind': 'tile', 'path': raw_path, 'width': width, 'height': height, 'col0': col0, 'row0': row0, 'tx': tx,
+        })
+        same = [plane for plane in self.tiles if plane['row0'] == row0]
+        drop = set(id(plane) for plane in same[:-4])
+        kept = []
+        for plane in self.tiles:
+            if id(plane) in drop:
+                os.remove(plane['path'])
+            else:
+                kept.append(plane)
+        self.tiles = kept
+
+    def finish_row(self, ty):
+        if self.next_mm is not None:
+            self.next_mm.flush()
+            del self.next_mm
+            self.next_mm = None
+            os.replace(self.next_path, self.top_path)
+        self.extra = [plane for plane in self.extra if plane['kind'] not in ('top', 'wrap')]
+        if ty + 1 < NY:
+            self.extra.append({
+                'kind': 'top', 'path': self.top_path, 'width': XSIZE, 'height': VERT,
+                'col0': 0, 'row0': (ty + 1) * TILE_H - VERT,
+            })
+        for plane in self.tiles:
+            os.remove(plane['path'])
+        self.tiles = []
+
+    def cap_plane(self, north):
+        if north:
+            self.capn_mm.flush()
+            return {'path': self.cap_n, 'width': XSIZE, 'height': CAP_ROWS, 'col0': 0, 'row0': 0}
+        self.caps_mm.flush()
+        return {
+            'path': self.cap_s, 'width': XSIZE, 'height': CAP_ROWS,
+            'col0': 0, 'row0': YSIZE - CAP_ROWS,
+        }
+
+
+def ingest(planes, tiles, done, packer, east, north):
+    hits = 0
+    for start in range(0, len(tiles), 2048):
+        batch = tiles[start:start + 2048]
+        for (face, x, y), img in sample_batch(planes, batch, east, north):
+            img = wac_fill(img, face, x, y)
+            packer.add(face, x, y, img)
+            done[face, x, y] = 1
+            hits += 1
+    return hits
+
+
+def polar_pass(window, done, packer, east, north, north_pole):
+    face = 4 if north_pole else 5
+    plane = window.cap_plane(north_pole)
+    tiles = [
+        (face, x, y)
+        for y in range(512 - 48, 512 + 48)
+        for x in range(512 - 48, 512 + 48)
+        if done[face, x, y] == 0
+    ]
+    hits = ingest([plane], tiles, done, packer, east, north)
+    print(f'polar face {face} filled {hits} of {len(tiles)} cap tiles', flush=True)
+
+
+def run_stream():
+    east, north = load_shift()
+    print(f'shift {east:.0f} m east, {north:.0f} m north', flush=True)
+    out = os.path.join(BUILD, 'out', 't')
+    work = os.path.join(BUILD, 'src', 'kaguya-work')
+    done, existing = load_done(out)
+    packer = Packer(out, decimate=existing == 0)
+    window = Window(work)
+    print(f'resume, {existing} level-10 atlases already on disk' if existing else 'fresh run', flush=True)
+    queue = Queue(maxsize=1)
+
+    def produce():
+        try:
+            for item in iter_tiles(URL, work):
+                queue.put(item)
+            queue.put(None)
+        except Exception as exc:
+            queue.put(exc)
+
+    threading.Thread(target=produce, daemon=True).start()
+    t0 = time.time()
+    try:
+        while True:
+            item = queue.get()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            index, tx, ty, width, height, path = item
+            raw_path = path + '.raw'
+            started = time.time()
+            decode_raw(path, width, height, raw_path, tx * TILE_W, ty * TILE_H)
+            os.remove(path)
+            window.add(tx, ty, width, height, raw_path)
+            tiles = candidates(tx * TILE_W, ty * TILE_H, width, height, done)
+            hits = ingest(window.planes(), tiles, done, packer, east, north)
+            packer.poll()
+            gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
+            print(
+                f'tile {index} ({tx},{ty}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
+                f'  total {time.time() - t0:.0f}s  GB {gb}',
+                flush=True,
+            )
+            if tx == NX - 1:
+                if ty == 0:
+                    polar_pass(window, done, packer, east, north, True)
+                window.finish_row(ty)
+                covered = [int(done[face].sum()) for face in range(6)]
+                print(f'row {ty} done, tiles per face {covered}', flush=True)
+        polar_pass(window, done, packer, east, north, False)
+    finally:
+        packer.close()
+    covered = [int(done[face].sum()) for face in range(6)]
+    print(f'sampled tiles per face {covered}', flush=True)
+    rebuild_coarser(out)
+    print('bytes GB ' + ' '.join(f'{packer.bytes[face] / 1e9:.3f}' for face in range(6)), flush=True)
+
+
+def measure(j2k, tx, ty, lat, lon, half_deg=0.3):
+    """Phase-correlate ortho gradients with an SLDEM hillshade and print the shift."""
+    from sldem import Lola, Sldem
+    half = int(round(half_deg / PX))
+    width = min(TILE_W, XSIZE - tx * TILE_W)
+    col = int(round((lon + 180.0) / PX - 0.5)) - tx * TILE_W
+    row = int(round((90.0 - lat) / PX - 0.5)) - ty * TILE_H
+    if col - half < 0 or row - half < 0 or col + half > width or row + half > min(TILE_H, YSIZE - ty * TILE_H):
+        raise SystemExit(f'window of {half_deg}° does not fit in tile {tx},{ty} at {lat},{lon}')
+    image = decode_rows(
+        j2k, width, row - half, row + half, tx * TILE_W, ty * TILE_H,
+    )[:, col - half:col + half].astype(np.float32)
+    root = os.path.join(BUILD, 'src')
+    dem_src = Sldem(os.path.join(root, 'sldem2015'), Lola(os.path.join(root, 'lola', 'ldem_128.img')))
+    lats = lat + (half - np.arange(image.shape[0]) - 0.5) * PX
+    lons = lon + (np.arange(image.shape[1]) - half + 0.5) * PX
+    lat_g, lon_g = np.meshgrid(lats, lons, indexing='ij')
+    dem = np.asarray(dem_src.metres(lat_g, lon_g, 40.0), np.float32)
+    ortho_g = np.hypot(*np.gradient(image))
+    dem_g = np.hypot(*np.gradient(dem))
+    ortho_g = (ortho_g - ortho_g.mean()) / (ortho_g.std() + 1e-6)
+    dem_g = (dem_g - dem_g.mean()) / (dem_g.std() + 1e-6)
+    spec = np.fft.rfft2(ortho_g) * np.conj(np.fft.rfft2(dem_g))
+    spec /= np.abs(spec) + 1e-9
+    corr = np.fft.fftshift(np.fft.irfft2(spec, s=ortho_g.shape))
+    cy, cx = corr.shape[0] // 2, corr.shape[1] // 2
+    radius = min(cy - 1, int(round(8000 / (M_PER_DEG * PX))))
+    sub = corr[cy - radius:cy + radius + 1, cx - radius:cx + radius + 1].copy()
+    peak = np.unravel_index(int(sub.argmax()), sub.shape)
+    dy, dx = int(peak[0] - radius), int(peak[1] - radius)
+    score = float(sub[peak])
+    sub[max(0, peak[0] - 4):peak[0] + 5, max(0, peak[1] - 4):peak[1] + 5] = -1
+    second = float(sub.max())
+    east = dx * PX * M_PER_DEG * np.cos(np.radians(lat))
+    north = -dy * PX * M_PER_DEG
+    print(
+        f'lat {lat:.2f} lon {lon:.2f}  {dx} px / {east:.0f} m east, {-dy} px / {north:.0f} m north'
+        f'  score {score:.4f} second {second:.4f} ratio {score / (second + 1e-9):.2f}'
+    )
+    os.makedirs('/tmp/kaguya-measure', exist_ok=True)
+    Image.fromarray(np.clip(image, 0, 255).astype(np.uint8)).save(f'/tmp/kaguya-measure/ortho-{lat:.1f}.png')
+    shade = dem_g - dem_g.min()
+    shade = (255 * shade / (shade.max() + 1e-6)).astype(np.uint8)
+    Image.fromarray(shade).save(f'/tmp/kaguya-measure/relief-{lat:.1f}.png')
+    return east, north, score, second
+
+
+def self_test():
+    from cube import dir_to_latlon, st_to_dir, tile_st
+    face, x, y = 0, 512, 480
+    s_grid, t_grid = tile_st(10, x, y, P_IMG)
+    lat, lon = dir_to_latlon(st_to_dir(face, s_grid, t_grid))
+    col = (lon + 180.0) / PX - 0.5
+    row = (90.0 - lat) / PX - 0.5
+    c0 = int(np.floor(col.min())) - 4
+    r0 = int(np.floor(row.min())) - 4
+    c1 = int(np.ceil(col.max())) + 5
+    r1 = int(np.ceil(row.max())) + 5
+    height, width = r1 - r0, c1 - c0
+    plane = (((np.arange(height) + r0)[:, None] * 3 + (np.arange(width) + c0)[None, :]) & 255).astype(np.uint8)
+    path = os.path.join(BUILD, 'kaguya-self.raw')
+    plane.tofile(path)
+    local_c = col - c0
+    local_r = row - r0
+    c0i = np.floor(local_c).astype(np.int32)
+    r0i = np.floor(local_r).astype(np.int32)
+    fc = local_c - c0i
+    fr = local_r - r0i
+    a = plane[r0i, c0i].astype(np.float64)
+    b = plane[r0i, c0i + 1].astype(np.float64)
+    c = plane[r0i + 1, c0i].astype(np.float64)
+    d = plane[r0i + 1, c0i + 1].astype(np.float64)
+    ref = np.clip(np.rint(a + (b - a) * fc + ((c + (d - c) * fc) - (a + (b - a) * fc)) * fr), 0, 255).astype(np.uint8)
+    got = dict(sample_batch([{
+        'path': path, 'width': width, 'height': height, 'col0': c0, 'row0': r0,
+    }], [(face, x, y), (2, 10, 10)], 0.0, 0.0))
+    if (face, x, y) not in got or (2, 10, 10) in got:
+        raise SystemExit('sampler coverage check failed')
+    diff = np.abs(got[(face, x, y)].astype(np.int16) - ref.astype(np.int16))
+    if int(diff.max()) > 1:
+        raise SystemExit(f'sampler error {int(diff.max())} DN')
+    atlas = wac_atlas(0, 0, 0)
+    if atlas.shape != (8 * P_IMG, 8 * P_IMG):
+        raise SystemExit(f'unexpected WAC atlas {atlas.shape}')
+    blank = np.zeros((P_IMG, P_IMG), np.uint8)
+    filled = wac_fill(blank, 0, 4, 4)
+    if int(filled.max()) == 0:
+        raise SystemExit('WAC fill produced an empty tile')
+    os.remove(path)
+    print('kaguya self-test ok')
+
+
+def smoke():
+    """Decode a short strip of the northwest tile and check one sampled cube tile against it."""
+    j2k = os.path.join(BUILD, 'src', 'kaguya-tile0.j2k')
+    y0, y1 = 150000, 152000
+    width = TILE_W
+    raw_path = os.path.join(BUILD, 'kaguya-smoke.raw')
+    image = decode_rows(j2k, width, y0, y1)
+    image.tofile(raw_path)
+    done = np.ones((6, 1 << FINE, 1 << FINE), np.uint8)
+    # Open a band of face 2 (far side, lon near 180) so the sampler has something to find.
+    done[:, :, :] = 1
+    tiles = candidates(0, y0, width, y1 - y0, np.zeros_like(done))
+    hits = list(sample_batch([{
+        'path': raw_path, 'width': width, 'height': y1 - y0, 'col0': 0, 'row0': y0,
+    }], tiles[:4000], 0.0, 0.0))
+    if not hits:
+        raise SystemExit(f'smoke sampled nothing from {len(tiles)} candidates')
+    (face, x, y), img = hits[0]
+    from cube import dir_to_latlon, st_to_dir, tile_st
+    s_grid, t_grid = tile_st(10, x, y, P_IMG)
+    lat, lon = dir_to_latlon(st_to_dir(face, s_grid, t_grid))
+    col = (lon + 180.0) / PX - 0.5
+    row = (90.0 - lat) / PX - 0.5
+    worst = 0.0
+    for py, px in ((0, 0), (P_IMG // 2, P_IMG // 2), (P_IMG - 1, P_IMG - 1)):
+        c = col[py, px]
+        r = row[py, px] - y0
+        c0i, r0i = int(np.floor(c)), int(np.floor(r))
+        fc, fr = c - c0i, r - r0i
+        a = float(image[r0i, c0i])
+        b = float(image[r0i, min(c0i + 1, width - 1)])
+        c_ = float(image[min(r0i + 1, image.shape[0] - 1), c0i])
+        d = float(image[min(r0i + 1, image.shape[0] - 1), min(c0i + 1, width - 1)])
+        ref = a + (b - a) * fc
+        ref = ref + (c_ + (d - c_) * fc - ref) * fr
+        worst = max(worst, abs(int(img[py, px]) - ref))
+    if worst > 1.5:
+        raise SystemExit(f'smoke pixel error {worst:.1f}')
+    os.remove(raw_path)
+    print(f'smoke ok, {len(hits)} tiles, max error {worst:.2f} DN, face {face} {x},{y}')
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ['--self-test']:
+        self_test()
+        return
+    if args == ['--smoke']:
+        smoke()
+        return
+    if args and args[0] == '--measure':
+        j2k, tx, ty, lat, lon = args[1], int(args[2]), int(args[3]), float(args[4]), float(args[5])
+        half = float(args[6]) if len(args) > 6 else 0.3
+        measure(j2k, tx, ty, lat, lon, half)
+        return
+    if args and args[0] == '--apply-shift':
+        save_shift(float(args[1]), float(args[2]), args[3] if len(args) > 3 else '')
+        print(f'wrote {shift_path()}')
+        return
+    run_stream()
+
+
+if __name__ == '__main__':
+    main()

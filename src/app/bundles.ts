@@ -21,7 +21,7 @@ interface Entry {
 
 interface Queued {
   name: string;
-  elevation: boolean;
+  kind: 'local' | 'elevation' | 'imagery';
   resolve: (bundle: DecodedBundle) => void;
   reject: (error: unknown) => void;
 }
@@ -72,16 +72,22 @@ export class BundleCache {
   }
 
   get(name: string): Promise<DecodedBundle> {
-    return this.enqueue(name, false);
+    return this.enqueue(name, 'local');
   }
 
   /** Elevation-only atlas for levels past the local imagery pack. A 404 rejects with `MissingTile`. */
   getElevation(name: string): Promise<DecodedBundle> {
-    return this.enqueue(name, true);
+    return this.enqueue(name, 'elevation');
   }
 
-  private enqueue(name: string, elevation: boolean): Promise<DecodedBundle> {
-    const existing = this.entries.get(name);
+  /** Kaguya imagery atlas. A 404 rejects with `MissingTile` and the tile keeps its parent image. */
+  getImagery(name: string): Promise<DecodedBundle> {
+    return this.enqueue(name, 'imagery');
+  }
+
+  private enqueue(name: string, kind: Queued['kind']): Promise<DecodedBundle> {
+    const key = cacheKey(kind, name);
+    const existing = this.entries.get(key);
     if (existing) {
       existing.touchedAt = performance.now();
       return existing.promise;
@@ -92,8 +98,8 @@ export class BundleCache {
       resolve = res;
       reject = rej;
     });
-    this.entries.set(name, { touchedAt: performance.now(), promise });
-    this.queue.push({ name, elevation, resolve, reject });
+    this.entries.set(key, { touchedAt: performance.now(), promise });
+    this.queue.push({ name, kind, resolve, reject });
     this.pump();
     return promise;
   }
@@ -142,9 +148,11 @@ export class BundleCache {
       const job = this.queue.shift();
       if (!job) break;
       this.inFlight++;
-      const finish = job.elevation ? this.fetchElevation(job) : this.fetchImagery(job);
+      const finish = job.kind === 'elevation' ? this.fetchElevation(job)
+        : job.kind === 'imagery' ? this.fetchRemoteImagery(job)
+        : this.fetchImagery(job);
       finish.catch((error: unknown) => {
-        this.entries.delete(job.name);
+        this.entries.delete(cacheKey(job.kind, job.name));
         job.reject(error);
       }).finally(() => {
         this.inFlight--;
@@ -171,6 +179,15 @@ export class BundleCache {
     job.resolve({ blob, dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
   }
 
+  private async fetchRemoteImagery(job: Queued): Promise<void> {
+    const response = await fetch(`${ELEVATION_TILE_BASE}/t/${job.name}.webp`);
+    if (response.status === 404) throw new MissingTile(job.name);
+    if (!response.ok) throw new Error(`${response.status} ${job.name}`);
+    const blob = await response.blob();
+    this.bytes += blob.size;
+    job.resolve({ blob, dem: new Uint8Array(), width: 0, size: blob.size, atlas: null, usedAt: 0 });
+  }
+
   private async fetchElevation(job: Queued): Promise<void> {
     const response = await fetch(`${ELEVATION_TILE_BASE}/t/${job.name}.png`);
     if (response.status === 404) throw new MissingTile(job.name);
@@ -180,6 +197,11 @@ export class BundleCache {
     this.bytes += size;
     job.resolve({ blob: new Blob(), dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
   }
+}
+
+/** Levels 7–8 fetch an elevation PNG and a Kaguya WebP under the same bundle name. */
+function cacheKey(kind: Queued['kind'], name: string): string {
+  return kind === 'local' ? name : `${kind}:${name}`;
 }
 
 function stringMap(value: unknown): Record<string, string> {

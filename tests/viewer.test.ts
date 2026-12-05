@@ -50,6 +50,8 @@ describe('bundles, indexes, and strides', () => {
     expect(cellOf(6, 1, 8, 0)).toEqual(['c/1_1_0', 0, 7]);
     expect(cellOf(7, 1, 8, 0)).toEqual(['d/1_1_0', 0, 7]);
     expect(cellOf(8, 2, 9, 3)).toEqual(['e/2_1_0', 1, 4]);
+    expect(cellOf(9, 3, 20, 8)).toEqual(['f/3_2_1', 4, 7]);
+    expect(cellOf(10, 1, 8, 0)).toEqual(['g/1_1_0', 0, 7]);
   });
 
   it('builds a complete grid whose full variant matches the unindexed quad count', () => {
@@ -139,7 +141,7 @@ describe('culling, shadows, and frame signature', () => {
     expect(optBits(defaultOpts(false))).toBe(0x1ff);
     expect(optBits(defaultOpts(true))).toBe(0);
     expect(morphRange(0, 100, 2)).toEqual([1e12, 1]);
-    expect(imageryUv(8, 5, 6, 1, 1)).toEqual([0.25, 0.25, 0.25, 0.25]);
+    expect(imageryUv(8, 5, 6, 6, 1, 1)).toEqual([0.25, 0.25, 0.25, 0.25]);
     expect(parentImageryUv(1, 0)).toEqual([0.5, 0.5, 0.5, 0.5]);
     expect(noiseOrigin([-1, 4096, 63]) .fine[2]).toBe(63);
     expect(noiseOrigin([-1, 0, 0]).coarse[0]).toBe(4095);
