@@ -102,7 +102,7 @@ python3 kaguya.py --measure tile.j2k tx ty lat lon   # optional, prints a shift
 python3 kaguya_supervise.py   # runs kaguya.py and restarts it after a crash
 ```
 
-`kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases and the open-atlas files are the checkpoint. A byte index lets the next attempt reopen a few tiles before the last finished one instead of re-reading the whole 195 GB file. A stream that loses sync reopens the current tile. A decoder strip that runs out of memory, or runs longer than five minutes, is split and retried.
+`kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases and the open-atlas files are the checkpoint. A byte index lets the next attempt reopen a few tiles before the last finished one instead of re-reading the whole 195 GB file. A stream that loses sync reopens the current tile. A decoder strip that runs out of memory, or runs longer than five minutes, is split and retried. The supervisor's quiet limit is 30 minutes of running time, so a clock step does not count as a stall. Overlap strips are repacked as single tiles on the mosaic grid.
 
 `kaguya.py` needs curl, NumPy, and Pillow, plus either Grok or an OpenJPEG 2.5.4 static library. Extracted tiles keep their column and row on the mosaic canvas; resetting that origin to zero makes every packet header parse wrong.
 

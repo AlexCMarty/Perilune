@@ -58,15 +58,17 @@ def main():
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-            quiet_since = time.time()
+            # Running time, not the wall clock. A suspended VM steps the wall
+            # clock forward and that used to look like a stalled decode.
+            quiet_since = time.monotonic()
             last_size = os.path.getsize(LOG)
             while proc.poll() is None:
                 time.sleep(20)
                 size = os.path.getsize(LOG)
                 if size != last_size:
                     last_size = size
-                    quiet_since = time.time()
-                elif time.time() - quiet_since > 30 * 60:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since > 30 * 60:
                     log_note = f'\n=== no log progress for 30 min, killing pid {proc.pid} ===\n'
                     with open(LOG, 'a') as log:
                         log.write(log_note)

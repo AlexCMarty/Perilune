@@ -1005,17 +1005,45 @@ def reopen_at(floor, index, header):
     return 0, 0
 
 
+def repack_tile(header, body, x0, y0, width, height):
+    """One mosaic tile as its own codestream, still on the full-canvas grid.
+
+    The extracted parts keep their original tile index. Grok only schedules
+    tile 0 from a one-tile header, so each part's index is cleared. The canvas
+    offsets stay at the tile's real column and row.
+    """
+    out = bytearray(patch_siz(header, x0, y0, width, height))
+    pos = 0
+    while pos + 12 <= len(body):
+        if body[pos:pos + 2] == b'\xff\xd9':
+            break
+        if body[pos:pos + 2] != b'\xff\x90':
+            raise RuntimeError(f'expected SOT in extracted tile at {pos}')
+        psot = int.from_bytes(body[pos + 6:pos + 10], 'big')
+        if psot < 12 or pos + psot > len(body):
+            raise RuntimeError(f'tile part length {psot} at {pos}')
+        part = bytearray(body[pos:pos + psot])
+        part[4:6] = b'\x00\x00'
+        out += part
+        pos += psot
+    out += b'\xff\xd9'
+    return bytes(out)
+
+
 def fetch_j2k(url, index, index_map, header, dest):
     start = index_map[index]
     end = index_map[index + 1]
     body = dest + '.body'
     subprocess.check_call(CURL + ['-r', f'{start}-{end - 1}', '-o', body, url])
-    with open(dest, 'wb') as handle:
-        handle.write(header)
-        with open(body, 'rb') as src:
-            shutil.copyfileobj(src, handle)
-        handle.write(b'\xff\xd9')
+    tx, ty = index % NX, index // NX
+    x0, y0 = tx * TILE_W, ty * TILE_H
+    width = min(TILE_W, XSIZE - x0)
+    height = min(TILE_H, YSIZE - y0)
+    with open(body, 'rb') as src:
+        payload = src.read()
     os.remove(body)
+    with open(dest, 'wb') as handle:
+        handle.write(repack_tile(header, payload, x0, y0, width, height))
 
 
 def fill_overlap(work, filename, row, tx0, tx1, index, header):
