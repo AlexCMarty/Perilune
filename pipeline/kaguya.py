@@ -155,9 +155,15 @@ def patch_siz(header, x0, y0, width, height):
     return bytes(header)
 
 
+CURL = [
+    'curl', '-fL', '--http1.1', '--retry', '8', '--retry-all-errors',
+    '--speed-limit', '20000', '--speed-time', '60', '-s',
+]
+
+
 class Stream:
     def __init__(self, url, offset=0):
-        cmd = ['curl', '-fL', '--retry', '8', '--retry-all-errors', '-s']
+        cmd = list(CURL)
         if offset:
             cmd += ['-r', f'{offset}-']
         cmd.append(url)
@@ -200,7 +206,7 @@ def main_header(stream):
         p += 2 + length
 
 
-def iter_tiles(url, work, http_offset=0, header=None, on_tile=None):
+def iter_tiles(url, work, http_offset=0, header=None, on_tile=None, offsets=None):
     """Yield (index, tx, ty, width, height, path) for every JPEG2000 tile.
 
     http_offset skips a prefix of the file. header is the codestream main
@@ -231,6 +237,7 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None):
                 handle.write(b'\xff\xd9')
             return index, tx, ty, width, height, path
 
+        resyncs = 0
         while True:
             marker_at = stream.pos()
             try:
@@ -241,7 +248,19 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None):
                 break
             stream.pull(12)
             if bytes(stream.blob[:2]) != b'\xff\x90':
-                raise RuntimeError(f'expected SOT {bytes(stream.blob[:4]).hex()}')
+                # A long HTTP/2 read of this file has landed mid-packet once.
+                # The tile itself is fine: a fresh range request parses it.
+                if current < 0 or offsets is None or current not in offsets or resyncs >= 2:
+                    raise RuntimeError(f'expected SOT {bytes(stream.blob[:4]).hex()}')
+                resyncs += 1
+                print(
+                    f'  stream lost sync at tile {current}, reopening at {offsets[current]} ({resyncs})',
+                    flush=True,
+                )
+                stream.close()
+                stream = Stream(url, offsets[current])
+                parts = bytearray()
+                continue
             isot = int.from_bytes(stream.blob[4:6], 'big')
             psot = int.from_bytes(stream.blob[6:10], 'big')
             if psot < 12:
@@ -261,6 +280,7 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None):
             del stream.blob[:psot]
             part[4:6] = b'\x00\x00'
             parts += part
+            resyncs = 0
         yielded = emit(current)
         if yielded:
             yield yielded
@@ -302,6 +322,8 @@ def stream_strip(mm, j2k, width, src_y0, src_y1, dst_y, x0=0, y_origin=0):
         [exe, '-H', GROK_THREADS, '-i', j2k, '-d', f'0,{src_y0},{width},{src_y1}', '--out-fmt', 'raw'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
+    timer = threading.Timer(300, proc.kill)
+    timer.start()
     err = []
     drainer = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
     drainer.start()
@@ -320,6 +342,7 @@ def stream_strip(mm, j2k, width, src_y0, src_y1, dst_y, x0=0, y_origin=0):
                 got += take
         rc = proc.wait()
     finally:
+        timer.cancel()
         if proc.poll() is None:
             proc.kill()
             proc.wait()
@@ -577,6 +600,27 @@ class Packer:
         """Earliest source tile still sitting in an open atlas, or None when all are sealed."""
         srcs = [slot['src'] for slot in self.atlases.values() if 'src' in slot]
         return min(srcs) if srcs else None
+
+    def open_state(self):
+        return [
+            {
+                'level': level, 'face': face, 'bx': bx, 'by': by,
+                'n': int(slot['n']), 'src': int(slot['src']),
+            }
+            for (level, face, bx, by), slot in self.atlases.items()
+        ]
+
+    def restore(self, entries):
+        kept = 0
+        size = 8 * P_IMG * 8 * P_IMG
+        for entry in entries:
+            path = self._atlas_file(entry['level'], entry['face'], entry['bx'], entry['by'])
+            if not os.path.isfile(path) or os.path.getsize(path) != size:
+                continue
+            key = (entry['level'], entry['face'], entry['bx'], entry['by'])
+            self.atlases[key] = {'n': int(entry['n']), 'path': path, 'src': int(entry['src'])}
+            kept += 1
+        return kept
 
     def _add(self, level, face, x, y, img, src):
         bx, by = x >> 3, y >> 3
@@ -881,12 +925,16 @@ def load_header():
         return handle.read()
 
 
-def reset_work(work):
-    """Drop decoded tiles from a dead run. Keep a finished row-overlap strip."""
+def reset_work(work, keep_atlases):
+    """Drop decoded tiles from a dead run. Keep a finished row-overlap strip.
+
+    Open-atlas files are kept when a manifest points at them, so a restart
+    does not have to repaint cubes that were already sampled.
+    """
     os.makedirs(work, exist_ok=True)
     keep = {'top.raw', 'top.ty'}
     for name in os.listdir(work):
-        if name in keep:
+        if name in keep or (keep_atlases and name == 'atlases'):
             continue
         path = os.path.join(work, name)
         if os.path.isdir(path):
@@ -901,6 +949,31 @@ def reset_work(work):
 
 def floor_path():
     return os.path.join(BUILD, 'out', 'kaguya-resume.json')
+
+
+def manifest_path():
+    return os.path.join(BUILD, 'out', 'kaguya-atlases.json')
+
+
+def load_manifest():
+    path = manifest_path()
+    if not os.path.isfile(path):
+        return {'last': -1, 'open': []}
+    with open(path) as handle:
+        data = json.load(handle)
+    data.setdefault('last', -1)
+    data.setdefault('open', [])
+    return data
+
+
+def save_manifest(last, entries):
+    path = manifest_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.part'
+    with open(tmp, 'w') as handle:
+        json.dump({'last': int(last), 'open': entries}, handle)
+        handle.write('\n')
+    os.replace(tmp, path)
 
 
 def load_floor():
@@ -936,10 +1009,7 @@ def fetch_j2k(url, index, index_map, header, dest):
     start = index_map[index]
     end = index_map[index + 1]
     body = dest + '.body'
-    subprocess.check_call([
-        'curl', '-fL', '--retry', '8', '--retry-all-errors', '-s',
-        '-r', f'{start}-{end - 1}', '-o', body, url,
-    ])
+    subprocess.check_call(CURL + ['-r', f'{start}-{end - 1}', '-o', body, url])
     with open(dest, 'wb') as handle:
         handle.write(header)
         with open(body, 'rb') as src:
@@ -996,19 +1066,28 @@ def run_stream():
     done, existing = load_done(out)
     index = load_index()
     header = load_header()
-    floor = load_floor()
-    planned = reopen_at(floor, index, header)
-    if planned is None:
-        print('resume floor is past the last source tile', flush=True)
+    manifest = load_manifest()
+    ingested_through = int(manifest['last'])
+    if ingested_through >= NX * NY - 1:
+        print('manifest is past the last source tile', flush=True)
         rebuild_coarser(out)
         return
-    start, offset = planned
+    if ingested_through >= 0 and header is not None and index:
+        nxt = ingested_through + 1
+        start = max((nxt // NX) * NX, max(0, nxt - 3))
+        if start and start not in index:
+            print(f'no byte index for tile {start}; reading from the start', flush=True)
+            start, offset, ingested_through = 0, 0, -1
+        else:
+            offset = index.get(start, 0) if start else 0
+    else:
+        start, offset, ingested_through = 0, 0, -1
     print(
-        f'resume floor {floor}, reopening at tile {start}, offset {offset}, '
+        f'last finished tile {ingested_through}, reopening at {start}, offset {offset}, '
         f'{existing} sealed level-10 atlases',
         flush=True,
     )
-    reset_work(work)
+    reset_work(work, keep_atlases=ingested_through >= 0)
     ty = start // NX
     tx = start % NX
     stamp_path = os.path.join(work, 'top.ty')
@@ -1026,16 +1105,19 @@ def run_stream():
         if ty > 0:
             if header is None or any((ty - 1) * NX + i not in index for i in range(NX)) or ty * NX not in index:
                 print(f'no overlap index for row {ty}; reading from the start', flush=True)
-                start, offset, tx, ty = 0, 0, 0, 0
+                start, offset, tx, ty, ingested_through = 0, 0, 0, 0, -1
             else:
                 print(f'rebuilding overlap above row {ty}', flush=True)
                 fill_overlap(work, 'top.raw', ty - 1, 0, NX, index, header)
                 with open(stamp_path, 'w') as handle:
                     handle.write(str(ty))
-    if tx > 0:
+    if tx > 0 and ingested_through >= 0:
         print(f'rebuilding row {ty} overlap before column {tx}', flush=True)
         fill_overlap(work, 'next.raw', ty, 0, tx, index, header)
     packer = Packer(out, decimate=existing == 0, scratch=os.path.join(work, 'atlases'))
+    if ingested_through >= 0:
+        restored = packer.restore(manifest['open'])
+        print(f'restored {restored} open atlases', flush=True)
     window = Window(work)
     window.preload_top(ty)
     queue = Queue(maxsize=1)
@@ -1048,7 +1130,7 @@ def run_stream():
 
     def produce():
         try:
-            for item in iter_tiles(URL, work, offset, header if offset else None, note):
+            for item in iter_tiles(URL, work, offset, header if offset else None, note, index):
                 queue.put(item)
             queue.put(None)
         except Exception as exc:
@@ -1072,16 +1154,23 @@ def run_stream():
             decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
             os.remove(path)
             window.add(tx_i, ty_i, width, height, raw_path)
-            tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
-            hits = ingest(window.planes(), tiles, done, packer, east, north, index_i)
-            save_floor(index_i + 1 if packer.resume_floor() is None else packer.resume_floor())
-            packer.poll()
-            gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
-            print(
-                f'tile {index_i} ({tx_i},{ty_i}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
-                f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB  GB {gb}',
-                flush=True,
-            )
+            if index_i <= ingested_through:
+                print(
+                    f'tile {index_i} ({tx_i},{ty_i}) window only  {time.time() - started:.0f}s'
+                    f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB',
+                    flush=True,
+                )
+            else:
+                tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
+                hits = ingest(window.planes(), tiles, done, packer, east, north, index_i)
+                save_manifest(index_i, packer.open_state())
+                packer.poll()
+                gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
+                print(
+                    f'tile {index_i} ({tx_i},{ty_i}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
+                    f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB  GB {gb}',
+                    flush=True,
+                )
             if tx_i == NX - 1:
                 if ty_i == 0:
                     polar_pass(window, done, packer, east, north, True)
