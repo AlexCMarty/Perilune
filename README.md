@@ -99,8 +99,10 @@ cc -O2 -I$OPENJPEG_ROOT/src/lib/openjp2 -I$OPENJPEG_ROOT/build/src/lib/openjp2 \
   $OPENJPEG_ROOT/build/bin/libopenjp2.a -lm -lpthread
 cc -O2 -o $PERILUNE_BUILD/kaguya_sample pipeline/kaguya_sample.c -lm
 python3 kaguya.py --measure tile.j2k tx ty lat lon   # optional, prints a shift
-python3 kaguya.py
+python3 kaguya_supervise.py   # runs kaguya.py and restarts it after a crash
 ```
+
+`kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases are the checkpoint. A byte index next to the output lets the next attempt reopen a few tiles before the first gap instead of re-reading the whole 195 GB file. Open atlases are files on disk, and a decoder strip that runs out of memory is split and retried.
 
 `kaguya.py` needs curl, NumPy, and Pillow, plus either Grok or an OpenJPEG 2.5.4 static library. Extracted tiles keep their column and row on the mosaic canvas; resetting that origin to zero makes every packet header parse wrong.
 

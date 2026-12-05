@@ -13,9 +13,14 @@ Each cube tile is WebP-packed 8×8, the same layout as level 6. Pixels that are
 A measured east/north shift, in metres, is read from
 `$PERILUNE_BUILD/out/kaguya-shift.json` when that file exists. Positive east
 means the ortho sits east of SLDEM, so sampling looks that far to the east.
-Re-running skips level-10 atlases that are already on disk.
+Re-running skips level-10 atlases that are already on disk. A byte index of
+the JPEG2000 tiles is kept beside the output, so a later run can resume at
+the first unfinished tile. `kaguya_supervise.py` restarts this script after
+a crash and stops if the tile number stops advancing.
 """
+import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -47,6 +52,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WAC_DIR = os.path.join(ROOT, 't', 'c')
 HERE = os.path.dirname(os.path.abspath(__file__))
 STRIP_ROWS = 32768
+GROK_THREADS = '3'
 VERT = 1024
 HANG = 8192
 CAP_ROWS = 3400
@@ -150,19 +156,24 @@ def patch_siz(header, x0, y0, width, height):
 
 
 class Stream:
-    def __init__(self, url):
-        self.proc = subprocess.Popen(
-            ['curl', '-fL', '--retry', '8', '--retry-all-errors', '-s', url],
-            stdout=subprocess.PIPE,
-        )
+    def __init__(self, url, offset=0):
+        cmd = ['curl', '-fL', '--retry', '8', '--retry-all-errors', '-s']
+        if offset:
+            cmd += ['-r', f'{offset}-']
+        cmd.append(url)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         self.blob = bytearray()
         self.total = 0
+        self.base = offset
+
+    def pos(self):
+        return self.base + self.total - len(self.blob)
 
     def pull(self, n):
         while len(self.blob) < n:
             chunk = self.proc.stdout.read(8 << 20)
             if not chunk:
-                raise EOFError(f'stream ended at {self.total}')
+                raise EOFError(f'stream ended at {self.base + self.total}')
             self.blob.extend(chunk)
             self.total += len(chunk)
 
@@ -189,14 +200,22 @@ def main_header(stream):
         p += 2 + length
 
 
-def iter_tiles(url, work):
-    """Yield (index, tx, ty, width, height, path) for every JPEG2000 tile."""
+def iter_tiles(url, work, http_offset=0, header=None, on_tile=None):
+    """Yield (index, tx, ty, width, height, path) for every JPEG2000 tile.
+
+    http_offset skips a prefix of the file. header is the codestream main
+    header, required when the stream does not start at byte 0. on_tile(index,
+    file_offset) fires at the first byte of each tile.
+    """
     os.makedirs(work, exist_ok=True)
-    stream = Stream(url)
+    stream = Stream(url, http_offset)
     try:
-        header = main_header(stream)
+        if header is None:
+            header = main_header(stream)
+            save_header(header)
         parts = bytearray()
         current = -1
+        seen = set()
 
         def emit(index):
             if index < 0 or not parts:
@@ -213,6 +232,7 @@ def iter_tiles(url, work):
             return index, tx, ty, width, height, path
 
         while True:
+            marker_at = stream.pos()
             try:
                 stream.pull(2)
             except EOFError:
@@ -227,6 +247,10 @@ def iter_tiles(url, work):
             if psot < 12:
                 raise RuntimeError(f'tile {isot} has psot {psot}')
             stream.pull(psot)
+            if isot not in seen:
+                seen.add(isot)
+                if on_tile is not None:
+                    on_tile(isot, marker_at)
             if isot != current and current >= 0:
                 yielded = emit(current)
                 if yielded:
@@ -254,37 +278,90 @@ def read_exact(handle, n):
     return bytes(buf)
 
 
-def decode_rows(j2k, width, y0, y1, x0=0, y_origin=0):
-    """Decode tile-local rows y0:y1. x0 and y_origin are the canvas offset in the SIZ marker."""
-    expect = (y1 - y0) * width
+def stream_strip(mm, j2k, width, src_y0, src_y1, dst_y, x0=0, y_origin=0):
+    """Decode source rows src_y0:src_y1 into mm starting at row dst_y.
+
+    Grok's stdout is written through in 8 MB pieces, so the strip is not also
+    held in a Python buffer while the decoder is alive. OpenJPEG still returns
+    one buffer, after the process has exited.
+    """
+    rows = src_y1 - src_y0
+    expect = rows * width
     grok = grok_launch()
-    if grok is not None:
-        exe, env = grok
-        proc = subprocess.run(
-            [exe, '-H', '4', '-i', j2k, '-d', f'0,{y0},{width},{y1}', '--out-fmt', 'raw'],
-            check=False, capture_output=True, env=env,
-        )
-        raw = proc.stdout
-        if proc.returncode != 0 or len(raw) != expect:
-            detail = proc.stderr.decode(errors='replace')[:300]
-            raise RuntimeError(f'grok strip {y0}:{y1} returned {len(raw)} bytes ({detail})')
-    else:
+    if grok is None:
         raw = subprocess.check_output(
-            [strip_bin(), j2k, str(y_origin + y0), str(y_origin + y1), str(x0), str(x0 + width)],
+            [strip_bin(), j2k, str(y_origin + src_y0), str(y_origin + src_y1), str(x0), str(x0 + width)],
             stderr=subprocess.DEVNULL,
         )
         if len(raw) != expect:
-            raise RuntimeError(f'strip {y0}:{y1} returned {len(raw)} bytes, expected {expect}')
-    return np.frombuffer(raw, np.uint8).reshape(y1 - y0, width)
+            raise RuntimeError(f'strip {src_y0}:{src_y1} returned {len(raw)} bytes, expected {expect}')
+        mm[dst_y:dst_y + rows] = np.frombuffer(raw, np.uint8).reshape(rows, width)
+        return
+    exe, env = grok
+    proc = subprocess.Popen(
+        [exe, '-H', GROK_THREADS, '-i', j2k, '-d', f'0,{src_y0},{width},{src_y1}', '--out-fmt', 'raw'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+    err = []
+    drainer = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
+    drainer.start()
+    flat = mm.reshape(-1)
+    base = dst_y * width
+    got = 0
+    rc = 1
+    try:
+        while True:
+            chunk = proc.stdout.read(8 << 20)
+            if not chunk:
+                break
+            take = min(len(chunk), expect - got)
+            if take > 0:
+                flat[base + got:base + got + take] = np.frombuffer(chunk, np.uint8, take)
+                got += take
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        drainer.join()
+    if rc != 0 or got != expect:
+        detail = err[0].decode(errors='replace')[:300] if err else ''
+        raise RuntimeError(f'grok strip {src_y0}:{src_y1} returned {got} bytes ({detail})')
+
+
+def decode_rows(j2k, width, y0, y1, x0=0, y_origin=0):
+    """Decode tile-local rows y0:y1. x0 and y_origin are the canvas offset in the SIZ marker."""
+    path = f'{j2k}.rows-{y0}'
+    mm = np.memmap(path, dtype=np.uint8, mode='w+', shape=(y1 - y0, width))
+    try:
+        stream_strip(mm, j2k, width, y0, y1, 0, x0, y_origin)
+        mm.flush()
+        return np.array(mm)
+    finally:
+        del mm
+        if os.path.isfile(path):
+            os.remove(path)
+
+
+def fill_rows(mm, j2k, width, y0, y1, x0, y_origin):
+    """Decode y0:y1. A strip that runs out of memory is split in half and retried."""
+    try:
+        stream_strip(mm, j2k, width, y0, y1, y0, x0, y_origin)
+    except RuntimeError as exc:
+        if y1 - y0 <= 8192:
+            raise
+        mid = y0 + (y1 - y0) // 2
+        print(f'  strip {y0}:{y1} failed ({exc}); splitting', flush=True)
+        fill_rows(mm, j2k, width, y0, mid, x0, y_origin)
+        fill_rows(mm, j2k, width, mid, y1, x0, y_origin)
 
 
 def decode_raw(j2k, width, height, raw_path, x0=0, y_origin=0):
-    step = 65536 if grok_launch() is not None else 32768
     mm = np.memmap(raw_path, dtype=np.uint8, mode='w+', shape=(height, width))
     y = 0
     while y < height:
-        y1 = min(height, y + step)
-        mm[y:y1] = decode_rows(j2k, width, y, y1, x0, y_origin)
+        y1 = min(height, y + STRIP_ROWS)
+        fill_rows(mm, j2k, width, y, y1, x0, y_origin)
         y = y1
     mm.flush()
     del mm
@@ -335,7 +412,8 @@ def sample_batch(planes, tiles, east, north):
         raise RuntimeError(f'sampler exit {rc}: {err.decode(errors="replace")[:400]}')
 
 
-def candidates(col0, row0, width, height, done):
+def footprints(col0, row0, width, height):
+    """Cube-tile rectangles a source window can touch, padded like the sampler."""
     nx = max(16, width // 500)
     ny = max(16, height // 500)
     cols = np.linspace(col0, col0 + width - 1, nx)
@@ -348,8 +426,8 @@ def candidates(col0, row0, width, height, done):
     direction = np.stack((np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)), axis=-1)
     dots = np.stack([direction @ face[0] for face in FACES], axis=-1)
     best = np.argmax(dots, axis=-1)
-    found = []
     n = 1 << FINE
+    found = []
     for face, basis in enumerate(FACES):
         mask = best == face
         if not np.any(mask):
@@ -362,6 +440,14 @@ def candidates(col0, row0, width, height, done):
         x1 = min(n, int(np.ceil((s.max() + 1) / 2 * n)) + 4)
         y0 = max(0, int(np.floor((t.min() + 1) / 2 * n)) - 3)
         y1 = min(n, int(np.ceil((t.max() + 1) / 2 * n)) + 4)
+        found.append((face, x0, x1, y0, y1))
+    return found
+
+
+def candidates(col0, row0, width, height, done):
+    found = []
+    n = 1 << FINE
+    for face, x0, x1, y0, y1 in footprints(col0, row0, width, height):
         # done is indexed [face, x, y], so argwhere's columns are (x offset, y offset).
         hole = np.argwhere(done[face, x0:x1, y0:y1] == 0)
         for dx, dy in hole.tolist():
@@ -370,6 +456,13 @@ def candidates(col0, row0, width, height, done):
                 raise RuntimeError(f'candidate {face},{x},{y} is outside the level-{FINE} grid')
             found.append((face, x, y))
     return found
+
+
+def needs_tile(col0, row0, width, height, done):
+    for face, x0, x1, y0, y1 in footprints(col0, row0, width, height):
+        if np.any(done[face, x0:x1, y0:y1] == 0):
+            return True
+    return False
 
 
 _wac = {}
@@ -439,17 +532,23 @@ def write_webp(path, raw, width, height):
 
 
 class Packer:
-    def __init__(self, out, decimate):
+    def __init__(self, out, decimate, scratch):
         self.out = out
         self.decimate = decimate
+        self.scratch = scratch
         self.atlases = {}
         self.tiles = {}
         self.bytes = {face: 0 for face in range(6)}
         self.counts = {face: {level: 0 for level in range(COARSE, FINE + 1)} for face in range(6)}
         self.pending = []
         self.pool = ThreadPoolExecutor(max_workers=2)
+        self.atlas_shape = (8 * P_IMG, 8 * P_IMG)
+        os.makedirs(scratch, exist_ok=True)
         for folder in FOLDERS.values():
             os.makedirs(os.path.join(out, folder), exist_ok=True)
+
+    def _atlas_file(self, level, face, bx, by):
+        return os.path.join(self.scratch, f'{level}_{face}_{bx}_{by}.raw')
 
     def close(self):
         self.poll()
@@ -469,27 +568,44 @@ class Packer:
                 print(f'FACE {face} level-10 atlases complete  {self.bytes[face] / 1e9:.2f} GB', flush=True)
         self.pending = still
 
-    def add(self, face, x, y, img):
-        self._add(FINE, face, x, y, img)
+    def add(self, face, x, y, img, src=0):
+        self._add(FINE, face, x, y, img, src)
         if len(self.pending) > 8:
             self.poll()
 
-    def _add(self, level, face, x, y, img):
+    def resume_floor(self):
+        """Earliest source tile still sitting in an open atlas, or None when all are sealed."""
+        srcs = [slot['src'] for slot in self.atlases.values() if 'src' in slot]
+        return min(srcs) if srcs else None
+
+    def _add(self, level, face, x, y, img, src):
         bx, by = x >> 3, y >> 3
         cx, cy = x & 7, 7 - (y & 7)
         key = (level, face, bx, by)
         slot = self.atlases.get(key)
+        path = self._atlas_file(level, face, bx, by)
         if slot is None:
-            slot = {'img': np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8), 'n': 0}
+            # A hole reads back as 0, same as the array this used to allocate.
+            with open(path, 'wb') as handle:
+                handle.truncate(8 * P_IMG * 8 * P_IMG)
+            slot = {'n': 0, 'path': path, 'src': src}
             self.atlases[key] = slot
-        slot['img'][cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
+        mm = np.memmap(path, dtype=np.uint8, mode='r+', shape=self.atlas_shape)
+        mm[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
+        mm.flush()
+        del mm
         slot['n'] += 1
+        slot['src'] = src if 'src' not in slot else min(slot['src'], src)
         if self.decimate and level > COARSE:
-            self.tiles[(level, face, x, y)] = img
+            self.tiles[(level, face, x, y)] = (img, src)
             self._decimate(level, face, x, y)
         if slot['n'] == 64:
-            path = os.path.join(self.out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
-            fut = self.pool.submit(write_webp, path, slot['img'].tobytes(), 8 * P_IMG, 8 * P_IMG)
+            mm = np.memmap(path, dtype=np.uint8, mode='r', shape=self.atlas_shape)
+            raw = mm.tobytes()
+            del mm
+            os.remove(path)
+            webp = os.path.join(self.out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
+            fut = self.pool.submit(write_webp, webp, raw, 8 * P_IMG, 8 * P_IMG)
             self.pending.append((face, level, fut))
             del self.atlases[key]
             if self.counts[face][FINE] == 0 or slot['n'] == 64:
@@ -500,17 +616,20 @@ class Packer:
     def _decimate(self, level, face, x, y):
         px, py = x >> 1, y >> 1
         children = {}
+        srcs = []
         for j in (0, 1):
             for i in (0, 1):
-                child = self.tiles.get((level, face, (px << 1) + i, (py << 1) + j))
-                if child is None:
+                item = self.tiles.get((level, face, (px << 1) + i, (py << 1) + j))
+                if item is None:
                     return
+                child, child_src = item
                 children[(i, j)] = child.astype(np.float32)
+                srcs.append(child_src)
         coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
         for j in (0, 1):
             for i in (0, 1):
                 self.tiles.pop((level, face, (px << 1) + i, (py << 1) + j), None)
-        self._add(level - 1, face, px, py, coarse)
+        self._add(level - 1, face, px, py, coarse, min(srcs))
 
 
 def load_done(out):
@@ -622,7 +741,10 @@ class Window:
                 'col0': XSIZE, 'row0': row0,
             })
         if self.next_mm is None:
-            self.next_mm = np.memmap(self.next_path, dtype=np.uint8, mode='w+', shape=(VERT, XSIZE))
+            # r+ keeps a prefix written before this row resumed. w+ would wipe it.
+            shape = (VERT, XSIZE)
+            ready = os.path.isfile(self.next_path) and os.path.getsize(self.next_path) == VERT * XSIZE
+            self.next_mm = np.memmap(self.next_path, dtype=np.uint8, mode='r+' if ready else 'w+', shape=shape)
         self.next_mm[:, col0:col0 + width] = mm[height - VERT:height]
         if ty == 0:
             if self.capn_mm is None:
@@ -654,6 +776,8 @@ class Window:
             os.replace(self.next_path, self.top_path)
         self.extra = [plane for plane in self.extra if plane['kind'] not in ('top', 'wrap')]
         if ty + 1 < NY:
+            with open(os.path.join(self.work, 'top.ty'), 'w') as handle:
+                handle.write(str(ty + 1))
             self.extra.append({
                 'kind': 'top', 'path': self.top_path, 'width': XSIZE, 'height': VERT,
                 'col0': 0, 'row0': (ty + 1) * TILE_H - VERT,
@@ -662,10 +786,22 @@ class Window:
             os.remove(plane['path'])
         self.tiles = []
 
+    def preload_top(self, ty):
+        if ty <= 0 or not os.path.isfile(self.top_path):
+            return
+        self.extra.append({
+            'kind': 'top', 'path': self.top_path, 'width': XSIZE, 'height': VERT,
+            'col0': 0, 'row0': ty * TILE_H - VERT,
+        })
+
     def cap_plane(self, north):
         if north:
+            if self.capn_mm is None:
+                return None
             self.capn_mm.flush()
             return {'path': self.cap_n, 'width': XSIZE, 'height': CAP_ROWS, 'col0': 0, 'row0': 0}
+        if self.caps_mm is None:
+            return None
         self.caps_mm.flush()
         return {
             'path': self.cap_s, 'width': XSIZE, 'height': CAP_ROWS,
@@ -673,13 +809,13 @@ class Window:
         }
 
 
-def ingest(planes, tiles, done, packer, east, north):
+def ingest(planes, tiles, done, packer, east, north, src):
     hits = 0
     for start in range(0, len(tiles), 2048):
         batch = tiles[start:start + 2048]
         for (face, x, y), img in sample_batch(planes, batch, east, north):
             img = wac_fill(img, face, x, y)
-            packer.add(face, x, y, img)
+            packer.add(face, x, y, img, src)
             done[face, x, y] = 1
             hits += 1
     return hits
@@ -687,15 +823,165 @@ def ingest(planes, tiles, done, packer, east, north):
 
 def polar_pass(window, done, packer, east, north, north_pole):
     face = 4 if north_pole else 5
-    plane = window.cap_plane(north_pole)
     tiles = [
         (face, x, y)
         for y in range(512 - 48, 512 + 48)
         for x in range(512 - 48, 512 + 48)
         if done[face, x, y] == 0
     ]
-    hits = ingest([plane], tiles, done, packer, east, north)
+    plane = window.cap_plane(north_pole)
+    if plane is None:
+        print(f'polar face {face} skipped, cap was not built', flush=True)
+        return
+    hits = ingest([plane], tiles, done, packer, east, north, 0 if north_pole else (NY - 1) * NX)
     print(f'polar face {face} filled {hits} of {len(tiles)} cap tiles', flush=True)
+
+
+def tile_index_path():
+    return os.path.join(BUILD, 'out', 'kaguya-tile-index.json')
+
+
+def header_file():
+    return os.path.join(BUILD, 'out', 'kaguya-main-header.bin')
+
+
+def load_index():
+    path = tile_index_path()
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as handle:
+        raw = json.load(handle)
+    return {int(key): int(value) for key, value in raw.items()}
+
+
+def save_index(index):
+    path = tile_index_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.part'
+    with open(tmp, 'w') as handle:
+        json.dump({str(key): int(value) for key, value in sorted(index.items())}, handle)
+        handle.write('\n')
+    os.replace(tmp, path)
+
+
+def save_header(header):
+    path = header_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.part'
+    with open(tmp, 'wb') as handle:
+        handle.write(header)
+    os.replace(tmp, path)
+
+
+def load_header():
+    path = header_file()
+    if not os.path.isfile(path):
+        return None
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def reset_work(work):
+    """Drop decoded tiles from a dead run. Keep a finished row-overlap strip."""
+    os.makedirs(work, exist_ok=True)
+    keep = {'top.raw', 'top.ty'}
+    for name in os.listdir(work):
+        if name in keep:
+            continue
+        path = os.path.join(work, name)
+        if os.path.isdir(path):
+            for child in os.listdir(path):
+                child_path = os.path.join(path, child)
+                if os.path.isfile(child_path):
+                    os.remove(child_path)
+            os.rmdir(path)
+        else:
+            os.remove(path)
+
+
+def floor_path():
+    return os.path.join(BUILD, 'out', 'kaguya-resume.json')
+
+
+def load_floor():
+    """Earliest source tile that was still in an open atlas when the last tile finished."""
+    path = floor_path()
+    if not os.path.isfile(path):
+        return 0
+    with open(path) as handle:
+        return int(json.load(handle)['floor'])
+
+
+def save_floor(floor):
+    path = floor_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.part'
+    with open(tmp, 'w') as handle:
+        json.dump({'floor': int(floor)}, handle)
+        handle.write('\n')
+    os.replace(tmp, path)
+
+
+def reopen_at(floor, index, header):
+    """Reopen three tiles before the unfinished atlases, staying inside the row."""
+    if floor >= NX * NY:
+        return None
+    start = max((floor // NX) * NX, max(0, floor - 3))
+    if start and header is not None and start in index:
+        return start, index[start]
+    return 0, 0
+
+
+def fetch_j2k(url, index, index_map, header, dest):
+    start = index_map[index]
+    end = index_map[index + 1]
+    body = dest + '.body'
+    subprocess.check_call([
+        'curl', '-fL', '--retry', '8', '--retry-all-errors', '-s',
+        '-r', f'{start}-{end - 1}', '-o', body, url,
+    ])
+    with open(dest, 'wb') as handle:
+        handle.write(header)
+        with open(body, 'rb') as src:
+            shutil.copyfileobj(src, handle)
+        handle.write(b'\xff\xd9')
+    os.remove(body)
+
+
+def fill_overlap(work, filename, row, tx0, tx1, index, header):
+    """Bottom VERT rows of tiles tx0:tx1 in a JPEG2000 row, for the sampler overlap."""
+    path = os.path.join(work, filename)
+    mm = np.memmap(path, dtype=np.uint8, mode='w+', shape=(VERT, XSIZE))
+    try:
+        for tx in range(tx0, tx1):
+            tile = row * NX + tx
+            dest = os.path.join(work, f'overlap-{tile}.j2k')
+            fetch_j2k(URL, tile, index, header, dest)
+            width = min(TILE_W, XSIZE - tx * TILE_W)
+            height = min(TILE_H, YSIZE - row * TILE_H)
+            strip = decode_rows(dest, width, height - VERT, height, tx * TILE_W, row * TILE_H)
+            mm[:, tx * TILE_W:tx * TILE_W + width] = strip
+            os.remove(dest)
+            print(f'  overlap row {row} tile {tile}', flush=True)
+    except Exception:
+        if os.path.isfile(path):
+            os.remove(path)
+        raise
+    else:
+        mm.flush()
+    finally:
+        del mm
+    return path
+
+
+def rss_mb():
+    try:
+        for line in open('/proc/self/status'):
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        return 0
+    return 0
 
 
 def run_stream():
@@ -703,15 +989,66 @@ def run_stream():
     print(f'shift {east:.0f} m east, {north:.0f} m north', flush=True)
     out = os.path.join(BUILD, 'out', 't')
     work = os.path.join(BUILD, 'src', 'kaguya-work')
+    free = shutil.disk_usage(out).free
+    print(f'free disk {free / 1e9:.0f} GB', flush=True)
+    if free < 40 * 10 ** 9:
+        raise SystemExit('less than 40 GB free')
     done, existing = load_done(out)
-    packer = Packer(out, decimate=existing == 0)
+    index = load_index()
+    header = load_header()
+    floor = load_floor()
+    planned = reopen_at(floor, index, header)
+    if planned is None:
+        print('resume floor is past the last source tile', flush=True)
+        rebuild_coarser(out)
+        return
+    start, offset = planned
+    print(
+        f'resume floor {floor}, reopening at tile {start}, offset {offset}, '
+        f'{existing} sealed level-10 atlases',
+        flush=True,
+    )
+    reset_work(work)
+    ty = start // NX
+    tx = start % NX
+    stamp_path = os.path.join(work, 'top.ty')
+    stamp = None
+    if os.path.isfile(stamp_path):
+        try:
+            stamp = int(open(stamp_path).read().strip())
+        except ValueError:
+            stamp = None
+    if ty == 0 or stamp != ty:
+        for name in ('top.raw', 'top.ty'):
+            path = os.path.join(work, name)
+            if os.path.isfile(path):
+                os.remove(path)
+        if ty > 0:
+            if header is None or any((ty - 1) * NX + i not in index for i in range(NX)) or ty * NX not in index:
+                print(f'no overlap index for row {ty}; reading from the start', flush=True)
+                start, offset, tx, ty = 0, 0, 0, 0
+            else:
+                print(f'rebuilding overlap above row {ty}', flush=True)
+                fill_overlap(work, 'top.raw', ty - 1, 0, NX, index, header)
+                with open(stamp_path, 'w') as handle:
+                    handle.write(str(ty))
+    if tx > 0:
+        print(f'rebuilding row {ty} overlap before column {tx}', flush=True)
+        fill_overlap(work, 'next.raw', ty, 0, tx, index, header)
+    packer = Packer(out, decimate=existing == 0, scratch=os.path.join(work, 'atlases'))
     window = Window(work)
-    print(f'resume, {existing} level-10 atlases already on disk' if existing else 'fresh run', flush=True)
+    window.preload_top(ty)
     queue = Queue(maxsize=1)
+
+    def note(tile_index, file_offset):
+        if index.get(tile_index) == file_offset:
+            return
+        index[tile_index] = file_offset
+        save_index(index)
 
     def produce():
         try:
-            for item in iter_tiles(URL, work):
+            for item in iter_tiles(URL, work, offset, header if offset else None, note):
                 queue.put(item)
             queue.put(None)
         except Exception as exc:
@@ -726,27 +1063,31 @@ def run_stream():
                 break
             if isinstance(item, Exception):
                 raise item
-            index, tx, ty, width, height, path = item
+            index_i, tx_i, ty_i, width, height, path = item
+            if index_i < start:
+                os.remove(path)
+                continue
             raw_path = path + '.raw'
             started = time.time()
-            decode_raw(path, width, height, raw_path, tx * TILE_W, ty * TILE_H)
+            decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
             os.remove(path)
-            window.add(tx, ty, width, height, raw_path)
-            tiles = candidates(tx * TILE_W, ty * TILE_H, width, height, done)
-            hits = ingest(window.planes(), tiles, done, packer, east, north)
+            window.add(tx_i, ty_i, width, height, raw_path)
+            tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
+            hits = ingest(window.planes(), tiles, done, packer, east, north, index_i)
+            save_floor(index_i + 1 if packer.resume_floor() is None else packer.resume_floor())
             packer.poll()
             gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
             print(
-                f'tile {index} ({tx},{ty}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
-                f'  total {time.time() - t0:.0f}s  GB {gb}',
+                f'tile {index_i} ({tx_i},{ty_i}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
+                f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB  GB {gb}',
                 flush=True,
             )
-            if tx == NX - 1:
-                if ty == 0:
+            if tx_i == NX - 1:
+                if ty_i == 0:
                     polar_pass(window, done, packer, east, north, True)
-                window.finish_row(ty)
+                window.finish_row(ty_i)
                 covered = [int(done[face].sum()) for face in range(6)]
-                print(f'row {ty} done, tiles per face {covered}', flush=True)
+                print(f'row {ty_i} done, tiles per face {covered}', flush=True)
         polar_pass(window, done, packer, east, north, False)
     finally:
         packer.close()
@@ -845,6 +1186,27 @@ def self_test():
     if int(filled.max()) == 0:
         raise SystemExit('WAC fill produced an empty tile')
     os.remove(path)
+    full = np.ones((6, 1 << FINE, 1 << FINE), np.uint8)
+    if needs_tile(0, 0, 2000, 2000, full):
+        raise SystemExit('needs_tile saw work on a full mask')
+    root = os.path.join(BUILD, 'kaguya-packer-test')
+    scratch = os.path.join(root, 'scratch')
+    shutil.rmtree(root, ignore_errors=True)
+    packer = Packer(root, decimate=False, scratch=scratch)
+    for ty in range(8):
+        for tx in range(8):
+            packer.add(1, tx, ty, np.full((P_IMG, P_IMG), 30 + tx + 8 * ty, np.uint8))
+    packer.close()
+    atlas = np.asarray(Image.open(os.path.join(root, 'g', '1_0_0.webp')).convert('L'))
+    cell_x, cell_y = 3, 5
+    cx, cy = cell_x, 7 - cell_y
+    got = int(atlas[cy * P_IMG + P_IMG // 2, cx * P_IMG + P_IMG // 2])
+    want = 30 + cell_x + 8 * cell_y
+    if abs(got - want) > 2:
+        raise SystemExit(f'atlas cell mismatch {got}, wanted {want}')
+    if os.listdir(scratch):
+        raise SystemExit('atlas scratch was not removed')
+    shutil.rmtree(root)
     print('kaguya self-test ok')
 
 
