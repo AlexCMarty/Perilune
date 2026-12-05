@@ -7,8 +7,15 @@ export const MOON_RADIUS_M = 1_737_400;
 export const MESH_SIDE = 65;
 export const IMAGE_TILE_PX = 384;
 export const DEM_SIDE = 129;
-/** Finest level that still has real imagery and elevation. */
+/** Finest level whose imagery is packed in the local `t/` atlas. */
 export const IMAGE_LEVELS = 6;
+/**
+ * Finest level with real elevation. Levels 7 and 8 are SLDEM2015 (LOLA poleward
+ * of 60°) and are fetched from `ELEVATION_TILE_BASE`, not from the git tree.
+ */
+export const ELEVATION_LEVELS = 8;
+/** Public R2 bucket on a custom domain. There is no Worker and no r2.dev host. */
+export const ELEVATION_TILE_BASE = 'https://tiles.alexmarty.dev';
 export const MAX_LEVEL = 22;
 export const QUARTER_TURN = Math.PI / 4;
 /** Arc length, in metres, of one cube-face edge at the mean radius. */

@@ -107,11 +107,19 @@ export function vnoise(x: number, y: number, z: number, salt: number): number {
   return (y0 + (y1 - y0) * fz) * 2 - 1;
 }
 
-export function octWeights(spacing: number): Float64Array {
+/**
+ * Octave weights for one mesh spacing.
+ * `demSpacing` is the posted elevation sample size. Craters the elevation already
+ * resolves drop out; a missing fine tile passes the coarser spacing and they return.
+ */
+export function octWeights(spacing: number, demSpacing = Number.POSITIVE_INFINITY): Float64Array {
   const weights = new Float64Array(CRATER_OCTAVES);
+  const dem = Number.isFinite(demSpacing) ? demSpacing : 1e12;
   for (let k = 0; k < CRATER_OCTAVES; k++) {
     const cell = CRATER_CELL0_M / (1 << k);
-    weights[k] = smooth(3 * spacing, 6 * spacing, cell);
+    const onMesh = smooth(3 * spacing, 6 * spacing, cell);
+    const inDem = smooth(2 * dem, 8 * dem, cell);
+    weights[k] = onMesh * (1 - inDem);
   }
   return weights;
 }

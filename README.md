@@ -6,7 +6,7 @@ An interactive 3D Moon you can fly down to the surface of, in the browser.
 
 - Real NASA imagery and elevation for the whole globe, streamed as a cube-sphere tile quadtree
 - Fly with WASD (or a touch joystick); movement is relative to where you face, and speed scales with altitude
-- Below about 90 km, where the real data runs out, procedurally generated craters, boulders and regolith continue the real terrain down to centimetre scale
+- Real imagery down to about 90 km, and real elevation down to about 20 km. Closer than that, procedurally generated craters, boulders and regolith continue the terrain to centimetre scale
 - ~9,000 IAU-named features with labels and type-ahead search
 - Star field from the HYG catalogue
 
@@ -38,7 +38,7 @@ npm run dev
 # then open http://localhost:8000
 ```
 
-`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/`, copies `data/` with it, and refreshes the browser bundle in `js/`. Imagery and elevation stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`. `npm run preview` serves the built page with those paths locally.
+`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/`, copies `data/` with it, and refreshes the browser bundle in `js/`. Imagery and elevation for levels 0–6 stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`. Elevation levels 7–8 are fetched from `https://tiles.alexmarty.dev` and are not in the git tree. `npm run preview` serves the built page with those paths locally.
 
 GitHub Pages publishes the repository root and does not run Vite. The live site loads the committed `js/` bundle, so commit the result of `npm run build` whenever viewer source changes.
 
@@ -56,8 +56,8 @@ src/worker.ts     geometry worker
 tests/            Vitest suite for the pure modules
 data/names.json   IAU lunar nomenclature
 data/stars.txt    HYG stars to magnitude 7.5
-t/                imagery (WebP) and elevation (PNG) tile bundles, levels 0–6
-pipeline/         Python scripts that build t/ from the NASA source data
+t/                local imagery and elevation bundles, levels 0–6
+pipeline/         Python scripts that build tiles from the NASA source data
 ```
 
 ## Rebuilding the tiles
@@ -77,10 +77,21 @@ python3 pack2.py               # bundles into $PERILUNE_BUILD/out/t
 
 Requires Python 3 with NumPy and Pillow (WebP support).
 
+Elevation levels 7 and 8 are a separate pass. SLDEM2015 (LOLA + Kaguya Terrain Camera, ±60°, 59 m) supplies the mid-latitudes; LOLA LDEM_128 fills the poles. The atlases use the same 8×8 elevation PNG layout as level 6 and are uploaded to the public R2 bucket behind `https://tiles.alexmarty.dev`. They are not committed.
+
+```sh
+cd pipeline
+python3 fetch_sldem.py          # JP2 tiles + ldem_128.img into $PERILUNE_BUILD/src
+python3 sldem.py                # writes $PERILUNE_BUILD/out/t/d and e
+python3 upload_r2.py            # needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+```
+
+`fetch_sldem.py` needs curl. `sldem.py` needs GDAL with the OpenJPEG driver. A missing level 7 or 8 atlas does not fail the tile: the viewer keeps the coarser elevation and lets procedural craters fill the gap.
+
 ## Credits
 
 - **Imagery:** NASA/GSFC/Arizona State University — LRO Camera (LROC) Wide Angle Camera global mosaic, 100 m
-- **Elevation:** NASA/GSFC — LRO Lunar Orbiter Laser Altimeter (LOLA) gridded DEM, LDEM_128
+- **Elevation:** NASA/GSFC — LRO Lunar Orbiter Laser Altimeter (LOLA) gridded DEM, LDEM_128. Levels 7–8 inside ±60° use SLDEM2015 (LOLA coregistered with the Kaguya Terrain Camera), 59 m, from the LOLA PDS node. Poles stay on LDEM_128.
 - **Feature names:** IAU/USGS Gazetteer of Planetary Nomenclature
 - **Stars:** [HYG database](https://github.com/astronexus/HYG-Database) v4.1 (CC BY-SA 4.0)
 - **Fonts:** Barlow and EB Garamond, via Google Fonts (SIL Open Font License)

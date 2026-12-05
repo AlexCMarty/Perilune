@@ -1,4 +1,4 @@
-import { FACE_ARC_M, MESH_SIDE, MOON_RADIUS_M, type Vec3 } from '../geo/constants';
+import { DEM_SIDE, FACE_ARC_M, MESH_SIDE, MOON_RADIUS_M, type Vec3 } from '../geo/constants';
 import { dirSTInto } from '../geo/cube';
 import { demSample, type DemGrid } from './dem';
 import { gatherCandidates, octWeights, proceduralHeight } from './procedural';
@@ -54,8 +54,10 @@ export function buildTile(job: TileJob): TileMesh {
   const s0 = -1 + x * size;
   const t0 = -1 + y * size;
   const spacing = FACE_ARC_M / (1 << L) / (MESH_SIDE - 1);
-  const weights = octWeights(spacing);
-  const parentWeights = L > 0 ? octWeights(spacing * 2) : weights;
+  const demSpacing = FACE_ARC_M / (1 << dem.L) / (DEM_SIDE - 1);
+  const parentSpacing = FACE_ARC_M / (1 << demP.L) / (DEM_SIDE - 1);
+  const weights = octWeights(spacing, demSpacing);
+  const parentWeights = L > 0 ? octWeights(spacing * 2, parentSpacing) : weights;
   const centreDir = new Float64Array(3);
   dirSTInto(f, s0 + size / 2, t0 + size / 2, centreDir);
   const centreHeight = demSample(dem, s0 + size / 2, t0 + size / 2);

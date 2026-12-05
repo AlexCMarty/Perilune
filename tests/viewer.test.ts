@@ -48,6 +48,8 @@ describe('bundles, indexes, and strides', () => {
     expect(cellOf(4, 4, 20, 8)).toEqual(['a/4_2_1', 4, 7]);
     expect(cellOf(5, 0, 10, 9)).toEqual(['b/0_1_1', 2, 6]);
     expect(cellOf(6, 1, 8, 0)).toEqual(['c/1_1_0', 0, 7]);
+    expect(cellOf(7, 1, 8, 0)).toEqual(['d/1_1_0', 0, 7]);
+    expect(cellOf(8, 2, 9, 3)).toEqual(['e/2_1_0', 1, 4]);
   });
 
   it('builds a complete grid whose full variant matches the unindexed quad count', () => {
@@ -152,7 +154,8 @@ describe('culling, shadows, and frame signature', () => {
     expect(loadsSaturated(5, 2)).toBe(false);
     expect(loadEligible({ L: 3, state: 0, parentDemReady: false })).toBe(false);
     expect(loadEligible({ L: 3, state: 0, parentDemReady: true })).toBe(true);
-    expect(loadEligible({ L: 7, state: 0, parentDemReady: false })).toBe(true);
+    expect(loadEligible({ L: 7, state: 0, parentDemReady: false })).toBe(false);
+    expect(loadEligible({ L: 8, state: 0, parentDemReady: true })).toBe(true);
     expect(evictionAge(1000)).toBe(20);
     expect(evictionAge(10)).toBe(240);
   });

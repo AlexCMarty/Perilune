@@ -5,7 +5,7 @@ R_MOON = 1737400.0
 P_IMG = 384          # image tile size (edge-centred samples)
 G_DEM = 129          # dem tile size (edge-centred samples)
 MAX_IMG_LEVEL = 6
-MAX_DEM_LEVEL = 6
+MAX_DEM_LEVEL = 8
 
 # face: (n, r, u)
 FACES = [

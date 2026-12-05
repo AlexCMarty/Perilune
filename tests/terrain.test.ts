@@ -39,6 +39,9 @@ describe('craters and noise', () => {
     expect(coarse[0]).toBe(0);
     expect(fine[0]).toBeCloseTo(1, 6);
     expect(faded[faded.length - 1]).toBe(0);
+    const covered = octWeights(1e-4, 10);
+    expect(covered[0]).toBe(0);
+    expect(covered[covered.length - 1]).toBeCloseTo(1, 5);
   });
 
   it('returns a finite height for a surface point', () => {

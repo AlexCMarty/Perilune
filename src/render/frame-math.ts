@@ -130,7 +130,7 @@ export function loadsSaturated(inFlight: number, workerCount: number): boolean {
 /** This tile cannot start a job yet. Later tiles in the want-list still can. */
 export function loadEligible(tile: { L: number; state: number; parentDemReady: boolean }): boolean {
   if (tile.state !== 0) return false;
-  if (tile.L > 0 && tile.L <= IMAGE_LEVELS && !tile.parentDemReady) return false;
+  if (tile.L > 0 && !tile.parentDemReady) return false;
   return true;
 }
 
