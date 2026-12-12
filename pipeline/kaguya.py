@@ -16,7 +16,12 @@ means the ortho sits east of SLDEM, so sampling looks that far to the east.
 Re-running skips level-10 atlases that are already on disk. A byte index of
 the JPEG2000 tiles is kept beside the output, so a later run can resume at
 the first unfinished tile. `kaguya_supervise.py` restarts this script after
-a crash and stops if the tile number stops advancing.
+a crash and stops if neither the tile number nor the closing work advances.
+
+After the last source tile, `finish` seals every atlas still open (cells the
+ortho never reached come from WAC), repairs level-10 atlases that an older
+resume sealed with undrawn cells, and rebuilds levels 7-9 from level 10. Each of
+those steps keeps what it wrote, so re-running the script continues them.
 """
 import json
 import os
@@ -26,6 +31,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import Pool
 from queue import Queue
 
 import numpy as np
@@ -546,6 +552,40 @@ def wac_fill(img, face, x, y):
     return out
 
 
+def cell_bit(x, y):
+    """Bit of a cube tile within its 8x8 atlas mask: column x & 7, row y & 7 (y up)."""
+    return (y & 7) * 8 + (x & 7)
+
+
+def raw_atlas(path):
+    return np.fromfile(path, np.uint8).reshape(8 * P_IMG, 8 * P_IMG)
+
+
+def atlas_cells(atlas):
+    """View an atlas as [y & 7, x & 7, row, col] cells. Atlas row 0 is the top (y & 7 == 7)."""
+    return atlas.reshape(8, P_IMG, 8, P_IMG).transpose(0, 2, 1, 3)[::-1]
+
+
+def painted_mask(atlas):
+    """Cells of a raw scratch atlas that hold anything. Undrawn cells are file holes (0)."""
+    drawn = atlas_cells(atlas).max(axis=(2, 3)) > 0
+    return sum(1 << (j * 8 + i) for j in range(8) for i in range(8) if drawn[j, i])
+
+
+def undrawn_mask(atlas):
+    """Cells of a decoded WebP atlas that were never drawn.
+
+    An undrawn cell is a file hole, so its interior decodes to exact 0 (measured: at
+    least 98% of pixels). A drawn cell had its 0 pixels replaced from WAC before
+    packing, so even a shadowed crater floor at 1-4 DN is under 10% exact 0. Testing
+    darkness instead would paint WAC over real shadow. WebP bleeds across cell
+    edges, so the border is ignored.
+    """
+    inner = atlas_cells(atlas)[:, :, 8:-8, 8:-8]
+    hole = (inner == 0).mean(axis=(2, 3)) > 0.5
+    return sum(1 << (j * 8 + i) for j in range(8) for i in range(8) if hole[j, i])
+
+
 def write_webp(path, raw, width, height):
     image = Image.frombytes('L', (width, height), raw)
     tmp = path + '.part'
@@ -605,10 +645,19 @@ class Packer:
         return [
             {
                 'level': level, 'face': face, 'bx': bx, 'by': by,
-                'n': int(slot['n']), 'src': int(slot['src']),
+                'n': int(slot['n']), 'mask': int(slot['mask']), 'src': int(slot['src']),
             }
             for (level, face, bx, by), slot in self.atlases.items()
         ]
+
+    def painted(self):
+        """Level-10 cells already drawn into open atlases, as (face, x, y)."""
+        for (level, face, bx, by), slot in self.atlases.items():
+            if level != FINE:
+                continue
+            for bit in range(64):
+                if slot['mask'] >> bit & 1:
+                    yield face, bx * 8 + (bit & 7), by * 8 + (bit >> 3)
 
     def restore(self, entries):
         kept = 0
@@ -618,7 +667,13 @@ class Packer:
             if not os.path.isfile(path) or os.path.getsize(path) != size:
                 continue
             key = (entry['level'], entry['face'], entry['bx'], entry['by'])
-            self.atlases[key] = {'n': int(entry['n']), 'path': path, 'src': int(entry['src'])}
+            # Manifests written before the mask existed only kept a count, which a
+            # resumed overlap could inflate. The atlas pixels say which cells are drawn.
+            mask = entry.get('mask')
+            if mask is None:
+                mask = painted_mask(raw_atlas(path))
+            mask = int(mask)
+            self.atlases[key] = {'n': bin(mask).count('1'), 'mask': mask, 'path': path, 'src': int(entry['src'])}
             kept += 1
         return kept
 
@@ -632,12 +687,17 @@ class Packer:
             # A hole reads back as 0, same as the array this used to allocate.
             with open(path, 'wb') as handle:
                 handle.truncate(8 * P_IMG * 8 * P_IMG)
-            slot = {'n': 0, 'path': path, 'src': src}
+            slot = {'n': 0, 'mask': 0, 'path': path, 'src': src}
             self.atlases[key] = slot
         mm = np.memmap(path, dtype=np.uint8, mode='r+', shape=self.atlas_shape)
         mm[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
         del mm
-        slot['n'] += 1
+        # Count each cell once. A cell drawn again (overlapping source tiles after a
+        # resume) used to count twice and seal the atlas with cells still black.
+        bit = 1 << cell_bit(x, y)
+        if not slot['mask'] & bit:
+            slot['mask'] |= bit
+            slot['n'] += 1
         slot['src'] = src if 'src' not in slot else min(slot['src'], src)
         if self.decimate and level > COARSE:
             self.tiles[(level, face, x, y)] = (img, src)
@@ -695,25 +755,181 @@ def tile_from_atlas(atlas, x, y):
     return atlas[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG]
 
 
-def rebuild_coarser(out):
-    """Fill any missing coarser imagery atlas from the level above it."""
-    cache = {}
+def atlas_path(out, level, face, bx, by):
+    return os.path.join(out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
 
-    def atlas(level, face, bx, by):
-        key = (level, face, bx, by)
-        image = cache.get(key)
+
+def read_webp(path):
+    return np.asarray(Image.open(path).convert('L'))
+
+
+def drop_ancestors(out, face, bx, by):
+    """Remove the coarser atlases built from a level-10 atlas, so they are rebuilt from it."""
+    for level in range(FINE - 1, COARSE - 1, -1):
+        bx, by = bx >> 1, by >> 1
+        path = atlas_path(out, level, face, bx, by)
+        if os.path.isfile(path):
+            os.remove(path)
+
+
+def wac_cells(img, face, bx, by, mask):
+    """Fill every cell whose bit is clear in mask from the level-6 WAC imagery."""
+    blank = np.zeros((P_IMG, P_IMG), np.uint8)
+    cells = atlas_cells(img)
+    for bit in range(64):
+        if not mask >> bit & 1:
+            cells[bit >> 3, bit & 7] = wac_fill(blank, face, bx * 8 + (bit & 7), by * 8 + (bit >> 3))
+
+
+def seal_leftovers(out, scratch, faces=range(6)):
+    """Seal every level-10 atlas still in scratch, then any atlas the ortho never reached.
+
+    A leftover atlas is merged with the WebP of the same name when one exists (one
+    sealed early, before the resume fix), and cells nothing drew come from WAC.
+    Each atlas is written before its scratch file goes, so a kill only repeats work.
+    """
+    full = (1 << 64) - 1
+    left = []
+    if os.path.isdir(scratch):
+        for name in sorted(os.listdir(scratch)):
+            level, face, bx, by = (int(v) for v in name[:-4].split('_'))
+            path = os.path.join(scratch, name)
+            if level != FINE:
+                os.remove(path)  # coarser levels are rebuilt from level 10 below
+            elif os.path.getsize(path) == 64 * P_IMG * P_IMG:
+                left.append((face, bx, by, path))
+            else:
+                os.remove(path)
+    print(f'  sealing {len(left)} leftover level-10 atlases', flush=True)
+    for i, (face, bx, by, path) in enumerate(left):
+        img = raw_atlas(path).copy()
+        mask = painted_mask(img)
+        webp = atlas_path(out, FINE, face, bx, by)
+        if os.path.isfile(webp):
+            old = read_webp(webp)
+            keep = full & ~mask & ~undrawn_mask(old)
+            ours, theirs = atlas_cells(img), atlas_cells(old)
+            for bit in range(64):
+                if keep >> bit & 1:
+                    ours[bit >> 3, bit & 7] = theirs[bit >> 3, bit & 7]
+            mask |= keep
+        wac_cells(img, face, bx, by, mask)
+        drop_ancestors(out, face, bx, by)
+        write_webp(webp, img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+        os.remove(path)
+        if i % 64 == 63:
+            print(f'  sealed {i + 1}/{len(left)}', flush=True)
+    folder = os.path.join(out, FOLDERS[FINE])
+    missing = [
+        (face, bx, by)
+        for face in faces for by in range(N_BUNDLE) for bx in range(N_BUNDLE)
+        if not os.path.isfile(os.path.join(folder, f'{face}_{bx}_{by}.webp'))
+    ]
+    for i, (face, bx, by) in enumerate(missing):
+        img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
+        wac_cells(img, face, bx, by, 0)
+        drop_ancestors(out, face, bx, by)
+        write_webp(atlas_path(out, FINE, face, bx, by), img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+        if i % 64 == 63:
+            print(f'  filled {i + 1}/{len(missing)} from WAC', flush=True)
+    print(f'sealed {len(left)} leftover and {len(missing)} WAC-only level-10 atlases', flush=True)
+
+
+def _scan_one(path):
+    return undrawn_mask(read_webp(path))
+
+
+def repair_undrawn(out, workers):
+    """Find level-10 atlases sealed with undrawn cells and fill those cells from WAC.
+
+    These are atlases an older resume sealed early whose missing cells no source
+    tile reached afterwards, so no leftover atlas holds them.
+
+    Scan progress is saved beside the output, so a restart continues the scan.
+    """
+    state_path = os.path.join(BUILD, 'out', 'kaguya-repair.json')
+    state = {'next': 0, 'undrawn': {}, 'fixed': 0}
+    if os.path.isfile(state_path):
+        with open(state_path) as handle:
+            state.update(json.load(handle))
+    if state.get('done'):
+        return
+
+    def save():
+        tmp = state_path + '.part'
+        with open(tmp, 'w') as handle:
+            json.dump(state, handle)
+        os.replace(tmp, state_path)
+
+    folder = os.path.join(out, FOLDERS[FINE])
+    names = sorted(name for name in os.listdir(folder) if name.endswith('.webp'))
+    chunk = 512
+    with Pool(workers) as pool:
+        while state['next'] < len(names):
+            part = names[state['next']:state['next'] + chunk]
+            for name, mask in zip(part, pool.map(_scan_one, [os.path.join(folder, n) for n in part], chunksize=16)):
+                if mask:
+                    state['undrawn'][name] = mask
+            state['next'] += len(part)
+            save()
+            print(f'  scanned {state["next"]}/{len(names)}, {len(state["undrawn"])} with undrawn cells', flush=True)
+    full = (1 << 64) - 1
+    for name in sorted(state['undrawn']):
+        face, bx, by = (int(v) for v in name[:-5].split('_'))
+        path = os.path.join(folder, name)
+        img = read_webp(path).copy()
+        wac_cells(img, face, bx, by, full & ~undrawn_mask(img))
+        drop_ancestors(out, face, bx, by)
+        write_webp(path, img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+        del state['undrawn'][name]
+        state['fixed'] += 1
+        save()
+        print(f'  repaired {name}', flush=True)
+    state['done'] = True
+    save()
+    print(f'repaired {state["fixed"]} level-10 atlases with undrawn cells', flush=True)
+
+
+_atlas_cache = {}
+
+
+def _coarse_one(job):
+    out, level, face, bx, by = job
+    child = level + 1
+
+    def atlas(cbx, cby):
+        key = (child, face, cbx, cby)
+        image = _atlas_cache.get(key)
         if image is None:
-            path = os.path.join(out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
-            image = np.asarray(Image.open(path).convert('L'))
-            cache[key] = image
-            if len(cache) > 8:
-                cache.pop(next(iter(cache)))
+            image = read_webp(atlas_path(out, child, face, cbx, cby))
+            _atlas_cache[key] = image
+            if len(_atlas_cache) > 8:
+                _atlas_cache.pop(next(iter(_atlas_cache)))
         return image
 
+    img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
+    for py in range(8):
+        for px in range(8):
+            x, y = bx * 8 + px, by * 8 + py
+            children = {}
+            for j in (0, 1):
+                for i in (0, 1):
+                    cx, cy = (x << 1) + i, (y << 1) + j
+                    children[(i, j)] = tile_from_atlas(atlas(cx >> 3, cy >> 3), cx, cy).astype(np.float32)
+            coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
+            cell_x, cell_y = px, 7 - py
+            img[cell_y * P_IMG:(cell_y + 1) * P_IMG, cell_x * P_IMG:(cell_x + 1) * P_IMG] = coarse
+    write_webp(atlas_path(out, level, face, bx, by), img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+
+
+def rebuild_coarser(out, workers=1):
+    """Fill any missing coarser imagery atlas from the level above it.
+
+    Prints a line every 64 atlases: the supervisor kills a run whose log goes quiet.
+    """
     for level in (FINE - 1, FINE - 2, COARSE):
         child = level + 1
-        folder = os.path.join(out, FOLDERS[level])
-        os.makedirs(folder, exist_ok=True)
+        os.makedirs(os.path.join(out, FOLDERS[level]), exist_ok=True)
         child_dir = os.path.join(out, FOLDERS[child])
         have = set()
         if os.path.isdir(child_dir):
@@ -721,32 +937,42 @@ def rebuild_coarser(out):
                 if name.endswith('.webp'):
                     face_s, bx_s, by_s = name[:-5].split('_')
                     have.add((int(face_s), int(bx_s), int(by_s)))
-        written = 0
         n = 1 << (level - 3)
-        for face in range(6):
-            for by in range(n):
-                for bx in range(n):
-                    path = os.path.join(folder, f'{face}_{bx}_{by}.webp')
-                    if os.path.isfile(path):
-                        continue
-                    kids = [(face, bx * 2 + i, by * 2 + j) for j in (0, 1) for i in (0, 1)]
-                    if any(kid not in have for kid in kids):
-                        continue
-                    img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
-                    for py in range(8):
-                        for px in range(8):
-                            x, y = bx * 8 + px, by * 8 + py
-                            children = {}
-                            for j in (0, 1):
-                                for i in (0, 1):
-                                    cx, cy = (x << 1) + i, (y << 1) + j
-                                    children[(i, j)] = tile_from_atlas(atlas(child, face, cx >> 3, cy >> 3), cx, cy).astype(np.float32)
-                            coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
-                            cell_x, cell_y = px, 7 - py
-                            img[cell_y * P_IMG:(cell_y + 1) * P_IMG, cell_x * P_IMG:(cell_x + 1) * P_IMG] = coarse
-                    write_webp(path, img.tobytes(), 8 * P_IMG, 8 * P_IMG)
+        jobs = [
+            (out, level, face, bx, by)
+            for face in range(6) for by in range(n) for bx in range(n)
+            if not os.path.isfile(atlas_path(out, level, face, bx, by))
+            and all((face, bx * 2 + i, by * 2 + j) in have for j in (0, 1) for i in (0, 1))
+        ]
+        written = 0
+        if workers > 1 and len(jobs) > 1:
+            with Pool(workers) as pool:
+                for _ in pool.imap_unordered(_coarse_one, jobs, chunksize=4):
                     written += 1
+                    if written % 64 == 0:
+                        print(f'  rebuilt {written}/{len(jobs)} level-{level}', flush=True)
+        else:
+            for job in jobs:
+                _coarse_one(job)
+                written += 1
+                if written % 64 == 0:
+                    print(f'  rebuilt {written}/{len(jobs)} level-{level}', flush=True)
         print(f'rebuilt {written} level-{level} atlases', flush=True)
+
+
+def finish(out, work):
+    """After the last source tile: seal what is left, repair early seals, rebuild 7-9."""
+    workers = max(1, min(4, (os.cpu_count() or 2) - 2))
+    seal_leftovers(out, os.path.join(work, 'atlases'))
+    save_manifest(NX * NY - 1, [])
+    repair_undrawn(out, workers)
+    rebuild_coarser(out, workers)
+    counts = []
+    for level in range(COARSE, FINE + 1):
+        folder = os.path.join(out, FOLDERS[level])
+        have = sum(1 for name in os.listdir(folder) if name.endswith('.webp'))
+        counts.append(f'level {level} {have}/{6 * (1 << (level - 3)) ** 2}')
+    print('finished: ' + ', '.join(counts), flush=True)
 
 
 class Window:
@@ -1097,7 +1323,7 @@ def run_stream():
     ingested_through = int(manifest['last'])
     if ingested_through >= NX * NY - 1:
         print('manifest is past the last source tile', flush=True)
-        rebuild_coarser(out)
+        finish(out, work)
         return
     if ingested_through >= 0 and header is not None and index:
         nxt = ingested_through + 1
@@ -1144,6 +1370,10 @@ def run_stream():
     packer = Packer(out, decimate=existing == 0, scratch=os.path.join(work, 'atlases'))
     if ingested_through >= 0:
         restored = packer.restore(manifest['open'])
+        # Cells already in an open atlas are done. Only sealed atlases used to count,
+        # so the overlap after a resume drew these cells again.
+        for face, x, y in packer.painted():
+            done[face, x, y] = 1
         print(f'restored {restored} open atlases', flush=True)
     window = Window(work)
     window.preload_top(ty)
@@ -1210,10 +1440,12 @@ def run_stream():
         polar_pass(window, done, packer, east, north, False)
     finally:
         packer.close()
+    # The south cap is drawn after the last tile's manifest. Record it before finishing.
+    save_manifest(NX * NY - 1, packer.open_state())
     covered = [int(done[face].sum()) for face in range(6)]
     print(f'sampled tiles per face {covered}', flush=True)
-    rebuild_coarser(out)
     print('bytes GB ' + ' '.join(f'{packer.bytes[face] / 1e9:.3f}' for face in range(6)), flush=True)
+    finish(out, work)
 
 
 def measure(j2k, tx, ty, lat, lon, half_deg=0.3):
@@ -1326,7 +1558,68 @@ def self_test():
     if os.listdir(scratch):
         raise SystemExit('atlas scratch was not removed')
     shutil.rmtree(root)
+    resume_test()
     print('kaguya self-test ok')
+
+
+def resume_test():
+    """A resumed run must not count a cell twice, and leftovers must seal without undrawn cells."""
+    root = os.path.join(BUILD, 'kaguya-resume-test')
+    scratch = os.path.join(root, 'scratch')
+    shutil.rmtree(root, ignore_errors=True)
+    cells = [(x, y) for y in range(8) for x in range(8)]
+    packer = Packer(root, decimate=False, scratch=scratch)
+    for x, y in cells[:40]:
+        packer.add(2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8), 5)
+    state = packer.open_state()
+    packer.close()
+    # A manifest from before the mask existed: the restore reads the cells from the pixels.
+    for entry in state:
+        del entry['mask']
+    done, _ = load_done(root)
+    packer = Packer(root, decimate=False, scratch=scratch)
+    packer.restore(state)
+    for face, x, y in packer.painted():
+        done[face, x, y] = 1
+    if int(done[2].sum()) != 40:
+        raise SystemExit(f'restore marked {int(done[2].sum())} cells done, wanted 40')
+    # The next source tile overlaps the last 8 cells drawn, then brings 16 more.
+    for x, y in cells[32:56]:
+        packer.add(2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8), 6)
+    if os.path.isfile(os.path.join(root, 'g', '2_0_0.webp')):
+        raise SystemExit('an atlas sealed before all 64 cells were drawn')
+    packer.close()
+    # An atlas sealed early by the old count: its top row black, those cells left in scratch.
+    early = np.full((8 * P_IMG, 8 * P_IMG), 90, np.uint8)
+    atlas_cells(early)[7, :] = 0
+    write_webp(os.path.join(root, 'g', '2_1_0.webp'), early.tobytes(), 8 * P_IMG, 8 * P_IMG)
+    late = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
+    atlas_cells(late)[7, :3] = 120
+    late.tofile(os.path.join(scratch, f'{FINE}_2_1_0.raw'))
+    # faces=() keeps the test from writing a WAC atlas for every empty bundle; wac_cells is checked below.
+    seal_leftovers(root, scratch, faces=())
+    if os.listdir(scratch):
+        raise SystemExit('leftover atlases stayed in scratch')
+    for name in ('2_0_0', '2_1_0'):
+        img = read_webp(os.path.join(root, 'g', f'{name}.webp'))
+        if undrawn_mask(img):
+            raise SystemExit(f'atlas {name} sealed with undrawn cells')
+    merged = atlas_cells(read_webp(os.path.join(root, 'g', '2_1_0.webp')))
+    if abs(int(merged[7, 1, 192, 192]) - 120) > 3 or abs(int(merged[3, 3, 192, 192]) - 90) > 3:
+        raise SystemExit('leftover atlas did not merge with the early seal')
+    blank = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
+    wac_cells(blank, 1, 40, 70, 0)
+    if undrawn_mask(blank):
+        raise SystemExit('a WAC-only atlas has undrawn cells')
+    # A shadowed but drawn cell (1-4 DN, never exact 0 before encoding) is not a hole.
+    shadow = np.full((8 * P_IMG, 8 * P_IMG), 80, np.uint8)
+    rng = np.random.default_rng(0)
+    atlas_cells(shadow)[2, 5] = rng.integers(1, 5, (P_IMG, P_IMG), dtype=np.uint8)
+    path = os.path.join(root, 'shadow.webp')
+    write_webp(path, shadow.tobytes(), 8 * P_IMG, 8 * P_IMG)
+    if undrawn_mask(read_webp(path)):
+        raise SystemExit('a shadowed cell was taken for an undrawn one')
+    shutil.rmtree(root)
 
 
 def smoke():
