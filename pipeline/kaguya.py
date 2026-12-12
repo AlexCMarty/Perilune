@@ -52,7 +52,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WAC_DIR = os.path.join(ROOT, 't', 'c')
 HERE = os.path.dirname(os.path.abspath(__file__))
 STRIP_ROWS = 32768
-GROK_THREADS = '3'
+GROK_THREADS = '4'
 VERT = 1024
 HANG = 8192
 CAP_ROWS = 3400
@@ -636,7 +636,6 @@ class Packer:
             self.atlases[key] = slot
         mm = np.memmap(path, dtype=np.uint8, mode='r+', shape=self.atlas_shape)
         mm[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
-        mm.flush()
         del mm
         slot['n'] += 1
         slot['src'] = src if 'src' not in slot else min(slot['src'], src)
@@ -1191,6 +1190,9 @@ def run_stream():
             else:
                 tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
                 hits = ingest(window.planes(), tiles, done, packer, east, north, index_i)
+                # Atlas pages are written back lazily. Sync them once per tile, before the
+                # manifest says this tile is done, instead of once per image.
+                os.sync()
                 save_manifest(index_i, packer.open_state())
                 packer.poll()
                 gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
