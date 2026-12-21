@@ -114,7 +114,7 @@ python3 kaguya_align.py check residual.npy                           # exit 1 if
 python3 kaguya_align.py map residual.npy --add                       # refine kaguya-shift.json, then rebuild
 ```
 
-To build unattended on a rented Ubuntu 24.04 x86-64 machine (16 cores, 64 GB of memory, 500 GB of disk), run `sudo pipeline/vm_build.sh install`. It installs what it needs, downloads the mosaic, builds, checks the alignment, and powers the machine off when it finishes or gives up. `pipeline/vm_build.sh status` shows progress. It never uploads.
+To build unattended on a rented Ubuntu 26.04 x86-64 machine (16 cores, 64 GB of memory, 500 GB of disk), run `sudo pipeline/vm_build.sh install`. It installs what it needs, downloads the mosaic, builds, checks the alignment, and powers the machine off when it finishes or gives up. `pipeline/vm_build.sh status` shows progress. It never uploads.
 
 ## Credits
 

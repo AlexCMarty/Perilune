@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the Kaguya imagery on a rented Ubuntu 24.04 x86-64 machine, unattended.
+# Build the Kaguya imagery on a rented Ubuntu 26.04 x86-64 machine, unattended.
+# (24.04 is too old: the Grok release needs OpenSSL 3.2.)
 #
 #   sudo pipeline/vm_build.sh install   # packages, decoder, source file, then start the service
 #   pipeline/vm_build.sh status         # progress
@@ -18,33 +19,37 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export PERILUNE_BUILD=${PERILUNE_BUILD:-/data/perilune}
 SOURCE_URL=https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Lunar_Kaguya_TC_Ortho_Global_4096ppd_v02.jp2
 GROK_URL=https://github.com/GrokImageCompression/grok/releases/download/v21.2.0/grok-ubuntu-latest.zip
-GROK_SHA256=797dc3980efbe12ada926a02063b09a5f2d213b626c3c5237b654e7b598811c0
+GROK_SHA256=084f72d90d06c05af344942496cfb8297d192bf82e5fadcc2cde81e4bbb72918
 LIMIT_HOURS=${LIMIT_HOURS:-36}
 GROK=$PERILUNE_BUILD/grok
 STATE=$PERILUNE_BUILD/state
 LOG=$PERILUNE_BUILD/build.log
 export KAGUYA_SOURCE=$PERILUNE_BUILD/src/$(basename "$SOURCE_URL")
 export KAGUYA_LOG=$PERILUNE_BUILD/kaguya-stream.log KAGUYA_LOCK=$PERILUNE_BUILD/kaguya-stream.lock
-export GRK_DECOMPRESS=$GROK/bin/grk_decompress LD_LIBRARY_PATH=$GROK/lib
+export GRK_DECOMPRESS=$GROK/bin/grk_decompress
 
 say() { echo "$(date -u '+%F %T') $*"; }
 
 install_grok() {
-    # A copy unpacked here by hand is used as it is, if it is the right build.
     if [ ! -x "$GRK_DECOMPRESS" ]; then
-        local tmp
+        local tmp found
         tmp=$(mktemp -d)
         curl -fsSL --retry 5 -o "$tmp/grok.zip" "$GROK_URL"
+        echo "$GROK_SHA256  $tmp/grok.zip" | sha256sum -c -
         unzip -q "$tmp/grok.zip" -d "$tmp/grok"
-        local found
         found=$(find "$tmp/grok" -name grk_decompress -type f | head -1)
         [ -n "$found" ] || { say "no grk_decompress in $GROK_URL"; return 1; }
         mkdir -p "$GROK"
         cp -a "$(dirname "$(dirname "$found")")/." "$GROK/"
-        chmod +x "$GRK_DECOMPRESS"
+        # The release has its own curl, and its libraries must not reach the system's.
+        rm -f "$GROK/bin/curl" "$GROK/bin/curl-config"
+        mv "$GROK/bin/grk_decompress" "$GROK/bin/grk_decompress.bin"
+        printf '#!/bin/sh\nLD_LIBRARY_PATH=%s exec %s "$@"\n' "$GROK/lib" "$GROK/bin/grk_decompress.bin" >"$GRK_DECOMPRESS"
+        chmod +x "$GRK_DECOMPRESS" "$GROK/bin/grk_decompress.bin"
         rm -rf "$tmp"
     fi
-    echo "$GROK_SHA256  $GRK_DECOMPRESS" | sha256sum -c -
+    say "decoder: $("$GRK_DECOMPRESS" --version 2>&1 | head -1)"
+    "$GRK_DECOMPRESS" --version >/dev/null 2>&1
 }
 
 fetch_source() {

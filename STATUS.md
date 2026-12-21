@@ -11,7 +11,7 @@ Written 2026-12-15 by Claude for the next Claude session. Read this whole file f
 - **Fix.** `pipeline/kaguya-shift.json` holds one east/north offset per tile, measured against the elevation tiles by
   `pipeline/kaguya_align.py`. The sampler undoes it. `kaguya.py --measure`, `--smoke` and the single global shift are gone.
 - **Ingest is parallel** (`KAGUYA_WORKERS`, `KAGUYA_GROK_THREADS`) and can read a local copy of the mosaic (`KAGUYA_SOURCE`).
-- **VM.** `pipeline/vm_build.sh` sets up an Ubuntu 24.04 machine, builds, measures the result against the terrain and
+- **VM.** `pipeline/vm_build.sh` sets up an Ubuntu 26.04 machine, builds, measures the result against the terrain and
   powers off. `$PERILUNE_BUILD/state` then says `aligned`, `misaligned` or `failed`. It never uploads.
 - The AWS account can only use EC2 in us-east-2 (Ohio). The source is downloaded there once.
 - Left to do: check the finished build, then steps 6-9 of the TODO list. The upload still needs the user's explicit OK.
