@@ -70,7 +70,8 @@ fetch_source() {
         [ -f "$marks/{}" ] && exit 0
         from=$(({} * part)); to=$((from + part - 1)); [ $to -ge $size ] && to=$((size - 1))
         for try in 1 2 3 4 5 6; do
-            curl -fsS -r $from-$to "$SOURCE_URL" |
+            # A few connections crawl. Drop them, the next try is usually fast.
+            curl -fsS --speed-limit 5000000 --speed-time 30 -r $from-$to "$SOURCE_URL" |
                 dd of="$KAGUYA_SOURCE" bs=1M oflag=seek_bytes seek=$from iflag=fullblock conv=notrunc 2>"$marks/{}.log" || true
             got=$(awk "/bytes/ {print \$1}" "$marks/{}.log")
             [ "$got" = $((to - from + 1)) ] && { mv "$marks/{}.log" "$marks/{}"; exit 0; }
