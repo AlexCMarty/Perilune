@@ -7,12 +7,16 @@ Each cube tile is WebP-packed 8×8, the same layout as level 6. Pixels that are
 0 in the ortho are filled from the packed WAC atlases in `t/c`.
 
     python3 kaguya.py --self-test
-    python3 kaguya.py --measure tile.j2k tx ty lat lon
     python3 kaguya.py                 # stream into $PERILUNE_BUILD/out/t
 
-A measured east/north shift, in metres, is read from
-`$PERILUNE_BUILD/out/kaguya-shift.json` when that file exists. Positive east
-means the ortho sits east of SLDEM, so sampling looks that far to the east.
+The mosaic is not on the LOLA control network. Each 3x3 degree JAXA tile in it is
+off by up to several hundred metres. `kaguya-shift.json` holds one measured
+east/north offset per tile (see `kaguya_align.py`) and the sampler undoes it.
+
+KAGUYA_SOURCE names a local copy of the mosaic (a path or URL). KAGUYA_WORKERS is
+the number of sampling processes and KAGUYA_GROK_THREADS the decoder's threads.
+Both default from the CPU count.
+
 Re-running skips level-10 atlases that are already on disk. A byte index of
 the JPEG2000 tiles is kept beside the output, so a later run can resume at
 the first unfinished tile. `kaguya_supervise.py` restarts this script after
@@ -30,8 +34,8 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import Pool, get_context
 from queue import Queue
 
 import numpy as np
@@ -43,13 +47,16 @@ from sample import BUILD
 from tiler import assemble, smooth_decimate
 
 URL = 'https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Lunar_Kaguya_TC_Ortho_Global_4096ppd_v02.jp2'
+if os.environ.get('KAGUYA_SOURCE'):
+    URL = os.environ['KAGUYA_SOURCE']
+    if '://' not in URL:
+        URL = 'file://' + os.path.abspath(URL)
 CODESTREAM = 4933
 PX = 0.000244135
 XSIZE, YSIZE = 1474593, 737297
 TILE_W, TILE_H = 20000, 204800
 NX = (XSIZE + TILE_W - 1) // TILE_W
 NY = (YSIZE + TILE_H - 1) // TILE_H
-M_PER_DEG = 2 * np.pi * 1737400.0 / 360.0
 FINE = 10
 COARSE = 7
 FOLDERS = {7: 'd', 8: 'e', 9: 'f', 10: 'g'}
@@ -57,8 +64,11 @@ N_BUNDLE = 128  # level-10 bundles along one face edge
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WAC_DIR = os.path.join(ROOT, 't', 'c')
 HERE = os.path.dirname(os.path.abspath(__file__))
+SHIFT_MAP = os.path.join(HERE, 'kaguya-shift.json')
 STRIP_ROWS = 32768
-GROK_THREADS = '4'
+CPUS = len(os.sched_getaffinity(0))
+WORKERS = int(os.environ.get('KAGUYA_WORKERS', max(1, CPUS - 2)))
+GROK_THREADS = os.environ.get('KAGUYA_GROK_THREADS', str(max(4, CPUS // 2)))
 VERT = 1024
 HANG = 8192
 CAP_ROWS = 3400
@@ -122,26 +132,18 @@ def sample_bin():
     return binary('kaguya_sample', 'kaguya_sample.c', ['-lm'])
 
 
-def shift_path():
-    return os.path.join(BUILD, 'out', 'kaguya-shift.json')
-
-
-def load_shift():
-    path = shift_path()
-    if not os.path.isfile(path):
-        return 0.0, 0.0
-    import json
-    with open(path) as handle:
-        body = json.load(handle)
-    return float(body['east_m']), float(body['north_m'])
-
-
-def save_shift(east_m, north_m, note):
-    import json
-    os.makedirs(os.path.dirname(shift_path()), exist_ok=True)
-    with open(shift_path(), 'w') as handle:
-        json.dump({'east_m': east_m, 'north_m': north_m, 'note': note}, handle, indent=2)
-        handle.write('\n')
+def write_shift_map(path):
+    """Write the per-tile offsets in the sampler's text format and return their count."""
+    with open(SHIFT_MAP) as handle:
+        rows = json.load(handle)['offsets_m']
+    if len(rows) != 60 or any(len(row) != 120 for row in rows):
+        raise SystemExit(f'{SHIFT_MAP} is not 60 rows of 120 tiles')
+    tmp = path + '.part'
+    with open(tmp, 'w') as handle:
+        for row in rows:
+            handle.write(' '.join(f'{east:.1f} {north:.1f}' for east, north in row) + '\n')
+    os.replace(tmp, path)
+    return sum(1 for row in rows for east, north in row if east or north)
 
 
 def patch_siz(header, x0, y0, width, height):
@@ -396,13 +398,13 @@ def decode_raw(j2k, width, height, raw_path, x0=0, y_origin=0):
     del mm
 
 
-def sample_batch(planes, tiles, east, north):
+def sample_batch(planes, tiles, shifts):
     if not tiles:
         return
     proc = subprocess.Popen(
         [sample_bin()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    lines = [f'{east:.6f} {north:.6f}', str(len(planes))]
+    lines = [shifts, str(len(planes))]
     for plane in planes:
         lines.append(f"{plane['path']} {plane['width']} {plane['height']} {plane['col0']} {plane['row0']}")
     lines.append(str(len(tiles)))
@@ -594,67 +596,81 @@ def write_webp(path, raw, width, height):
     return os.path.getsize(path)
 
 
+def scratch_atlas(scratch, face, bx, by):
+    return os.path.join(scratch, f'{FINE}_{face}_{bx}_{by}.raw')
+
+
+def seal_atlas(raw_path, webp):
+    """Encode a full scratch atlas. The scratch file goes only once the WebP is in place."""
+    size = write_webp(webp, open(raw_path, 'rb').read(), 8 * P_IMG, 8 * P_IMG)
+    os.remove(raw_path)
+    return size
+
+
+def draw_cell(scratch, face, x, y, img):
+    """Write one cube tile into its scratch atlas. Workers never share a cell."""
+    path = scratch_atlas(scratch, face, x >> 3, y >> 3)
+    # A hole reads back as 0. Opening for append never clears an existing atlas.
+    with open(path, 'ab') as handle:
+        handle.truncate(64 * P_IMG * P_IMG)
+    mm = np.memmap(path, dtype=np.uint8, mode='r+', shape=(8 * P_IMG, 8 * P_IMG))
+    tile_from_atlas(mm, x, y)[:] = img
+
+
+def ingest_batch(planes, tiles, shifts, scratch):
+    """Sample cube tiles into their scratch atlases. Runs in a worker; returns the tiles drawn."""
+    drawn = []
+    for (face, x, y), img in sample_batch(planes, tiles, shifts):
+        draw_cell(scratch, face, x, y, wac_fill(img, face, x, y))
+        drawn.append((face, x, y))
+    return drawn
+
+
+def worker_pool(workers):
+    """Processes for sampling and encoding. A killed worker raises here instead of hanging.
+
+    The workers fork now, before this process has threads or large mappings.
+    """
+    sample_bin()  # compiled once here, not by several workers at the same time
+    pool = ProcessPoolExecutor(workers, mp_context=get_context('fork'))
+    pool.submit(os.getpid).result()
+    return pool
+
+
 class Packer:
-    def __init__(self, out, decimate, scratch):
+    """Tracks which cells of each level-10 atlas are drawn, and seals the full ones."""
+
+    def __init__(self, out, scratch, pool):
         self.out = out
-        self.decimate = decimate
         self.scratch = scratch
+        self.pool = pool
         self.atlases = {}
-        self.tiles = {}
         self.bytes = {face: 0 for face in range(6)}
-        self.counts = {face: {level: 0 for level in range(COARSE, FINE + 1)} for face in range(6)}
+        self.sealed = {face: 0 for face in range(6)}
         self.pending = []
-        self.pool = ThreadPoolExecutor(max_workers=2)
-        self.atlas_shape = (8 * P_IMG, 8 * P_IMG)
         os.makedirs(scratch, exist_ok=True)
         for folder in FOLDERS.values():
             os.makedirs(os.path.join(out, folder), exist_ok=True)
 
-    def _atlas_file(self, level, face, bx, by):
-        return os.path.join(self.scratch, f'{level}_{face}_{bx}_{by}.raw')
-
-    def close(self):
-        self.poll()
-        self.pool.shutdown(wait=True)
-        self.poll()
-
-    def poll(self):
-        still = []
-        for face, level, fut in self.pending:
-            if not fut.done():
-                still.append((face, level, fut))
-                continue
-            size = fut.result()
-            self.bytes[face] += size
-            self.counts[face][level] += 1
-            if level == FINE and self.counts[face][FINE] == N_BUNDLE * N_BUNDLE:
-                print(f'FACE {face} level-10 atlases complete  {self.bytes[face] / 1e9:.2f} GB', flush=True)
-        self.pending = still
-
-    def add(self, face, x, y, img, src=0):
-        self._add(FINE, face, x, y, img, src)
-        if len(self.pending) > 8:
-            self.poll()
-
-    def resume_floor(self):
-        """Earliest source tile still sitting in an open atlas, or None when all are sealed."""
-        srcs = [slot['src'] for slot in self.atlases.values() if 'src' in slot]
-        return min(srcs) if srcs else None
+    def flush(self):
+        """Wait for every atlas being encoded, so a checkpoint never misses one."""
+        for face, job in self.pending:
+            self.bytes[face] += job.result()
+            self.sealed[face] += 1
+        self.pending = []
 
     def open_state(self):
         return [
             {
-                'level': level, 'face': face, 'bx': bx, 'by': by,
+                'level': FINE, 'face': face, 'bx': bx, 'by': by,
                 'n': int(slot['n']), 'mask': int(slot['mask']), 'src': int(slot['src']),
             }
-            for (level, face, bx, by), slot in self.atlases.items()
+            for (face, bx, by), slot in self.atlases.items()
         ]
 
     def painted(self):
         """Level-10 cells already drawn into open atlases, as (face, x, y)."""
-        for (level, face, bx, by), slot in self.atlases.items():
-            if level != FINE:
-                continue
+        for (face, bx, by), slot in self.atlases.items():
             for bit in range(64):
                 if slot['mask'] >> bit & 1:
                     yield face, bx * 8 + (bit & 7), by * 8 + (bit >> 3)
@@ -663,76 +679,39 @@ class Packer:
         kept = 0
         size = 8 * P_IMG * 8 * P_IMG
         for entry in entries:
-            path = self._atlas_file(entry['level'], entry['face'], entry['bx'], entry['by'])
+            if entry['level'] != FINE:
+                continue  # an older run packed the coarser levels as it went
+            key = (entry['face'], entry['bx'], entry['by'])
+            path = scratch_atlas(self.scratch, *key)
             if not os.path.isfile(path) or os.path.getsize(path) != size:
                 continue
-            key = (entry['level'], entry['face'], entry['bx'], entry['by'])
             # Manifests written before the mask existed only kept a count, which a
             # resumed overlap could inflate. The atlas pixels say which cells are drawn.
             mask = entry.get('mask')
             if mask is None:
                 mask = painted_mask(raw_atlas(path))
             mask = int(mask)
-            self.atlases[key] = {'n': bin(mask).count('1'), 'mask': mask, 'path': path, 'src': int(entry['src'])}
+            self.atlases[key] = {'n': bin(mask).count('1'), 'mask': mask, 'src': int(entry['src'])}
             kept += 1
         return kept
 
-    def _add(self, level, face, x, y, img, src):
-        bx, by = x >> 3, y >> 3
-        cx, cy = x & 7, 7 - (y & 7)
-        key = (level, face, bx, by)
-        slot = self.atlases.get(key)
-        path = self._atlas_file(level, face, bx, by)
-        if slot is None:
-            # A hole reads back as 0, same as the array this used to allocate.
-            with open(path, 'wb') as handle:
-                handle.truncate(8 * P_IMG * 8 * P_IMG)
-            slot = {'n': 0, 'mask': 0, 'path': path, 'src': src}
-            self.atlases[key] = slot
-        mm = np.memmap(path, dtype=np.uint8, mode='r+', shape=self.atlas_shape)
-        mm[cy * P_IMG:(cy + 1) * P_IMG, cx * P_IMG:(cx + 1) * P_IMG] = img
-        del mm
+    def mark(self, face, x, y, src):
+        """Record a drawn cell, and seal its atlas when that was the last one."""
+        key = (face, x >> 3, y >> 3)
+        slot = self.atlases.setdefault(key, {'n': 0, 'mask': 0, 'src': src})
         # Count each cell once. A cell drawn again (overlapping source tiles after a
         # resume) used to count twice and seal the atlas with cells still black.
         bit = 1 << cell_bit(x, y)
         if not slot['mask'] & bit:
             slot['mask'] |= bit
             slot['n'] += 1
-        slot['src'] = src if 'src' not in slot else min(slot['src'], src)
-        if self.decimate and level > COARSE:
-            self.tiles[(level, face, x, y)] = (img, src)
-            self._decimate(level, face, x, y)
+        slot['src'] = min(slot['src'], src)
         if slot['n'] == 64:
-            mm = np.memmap(path, dtype=np.uint8, mode='r', shape=self.atlas_shape)
-            raw = mm.tobytes()
-            del mm
-            os.remove(path)
-            webp = os.path.join(self.out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
-            fut = self.pool.submit(write_webp, webp, raw, 8 * P_IMG, 8 * P_IMG)
-            self.pending.append((face, level, fut))
+            job = self.pool.submit(
+                seal_atlas, scratch_atlas(self.scratch, *key), atlas_path(self.out, FINE, *key),
+            )
+            self.pending.append((face, job))
             del self.atlases[key]
-            if self.counts[face][FINE] == 0 or slot['n'] == 64:
-                done = sum(self.counts[f][FINE] for f in range(6)) + sum(1 for f, lv, _ in self.pending if lv == FINE)
-                if done % 256 == 0:
-                    print(f'  queued level-10 bundles ~{done}  open atlases {len(self.atlases)}', flush=True)
-
-    def _decimate(self, level, face, x, y):
-        px, py = x >> 1, y >> 1
-        children = {}
-        srcs = []
-        for j in (0, 1):
-            for i in (0, 1):
-                item = self.tiles.get((level, face, (px << 1) + i, (py << 1) + j))
-                if item is None:
-                    return
-                child, child_src = item
-                children[(i, j)] = child.astype(np.float32)
-                srcs.append(child_src)
-        coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
-        for j in (0, 1):
-            for i in (0, 1):
-                self.tiles.pop((level, face, (px << 1) + i, (py << 1) + j), None)
-        self._add(level - 1, face, px, py, coarse, min(srcs))
 
 
 def load_done(out):
@@ -962,11 +941,10 @@ def rebuild_coarser(out, workers=1):
 
 def finish(out, work):
     """After the last source tile: seal what is left, repair early seals, rebuild 7-9."""
-    workers = max(1, min(4, (os.cpu_count() or 2) - 2))
     seal_leftovers(out, os.path.join(work, 'atlases'))
     save_manifest(NX * NY - 1, [])
-    repair_undrawn(out, workers)
-    rebuild_coarser(out, workers)
+    repair_undrawn(out, WORKERS)
+    rebuild_coarser(out, WORKERS)
     counts = []
     for level in range(COARSE, FINE + 1):
         folder = os.path.join(out, FOLDERS[level])
@@ -1078,19 +1056,29 @@ class Window:
         }
 
 
-def ingest(planes, tiles, done, packer, east, north, src):
+def ingest(pool, planes, tiles, done, packer, shifts, src):
+    """Draw every listed cube tile the planes cover, across the worker pool."""
+    atlases = {}
+    for face, x, y in tiles:
+        atlases.setdefault((face, x >> 3, y >> 3), []).append((face, x, y))
+    # Whole atlases per batch: one worker owns an atlas, and its WAC reads stay local.
+    batches = [[]]
+    for cells in atlases.values():
+        if len(batches[-1]) >= 256:
+            batches.append([])
+        batches[-1] += cells
+    planes = [{key: plane[key] for key in ('path', 'width', 'height', 'col0', 'row0')} for plane in planes]
+    jobs = [pool.submit(ingest_batch, planes, batch, shifts, packer.scratch) for batch in batches if batch]
     hits = 0
-    for start in range(0, len(tiles), 2048):
-        batch = tiles[start:start + 2048]
-        for (face, x, y), img in sample_batch(planes, batch, east, north):
-            img = wac_fill(img, face, x, y)
-            packer.add(face, x, y, img, src)
+    for job in jobs:
+        for face, x, y in job.result():
+            packer.mark(face, x, y, src)
             done[face, x, y] = 1
             hits += 1
     return hits
 
 
-def polar_pass(window, done, packer, east, north, north_pole):
+def polar_pass(pool, window, done, packer, shifts, north_pole):
     face = 4 if north_pole else 5
     tiles = [
         (face, x, y)
@@ -1102,7 +1090,7 @@ def polar_pass(window, done, packer, east, north, north_pole):
     if plane is None:
         print(f'polar face {face} skipped, cap was not built', flush=True)
         return
-    hits = ingest([plane], tiles, done, packer, east, north, 0 if north_pole else (NY - 1) * NX)
+    hits = ingest(pool, [plane], tiles, done, packer, shifts, 0 if north_pole else (NY - 1) * NX)
     print(f'polar face {face} filled {hits} of {len(tiles)} cap tiles', flush=True)
 
 
@@ -1172,10 +1160,6 @@ def reset_work(work, keep_atlases):
             os.remove(path)
 
 
-def floor_path():
-    return os.path.join(BUILD, 'out', 'kaguya-resume.json')
-
-
 def manifest_path():
     return os.path.join(BUILD, 'out', 'kaguya-atlases.json')
 
@@ -1199,35 +1183,6 @@ def save_manifest(last, entries):
         json.dump({'last': int(last), 'open': entries}, handle)
         handle.write('\n')
     os.replace(tmp, path)
-
-
-def load_floor():
-    """Earliest source tile that was still in an open atlas when the last tile finished."""
-    path = floor_path()
-    if not os.path.isfile(path):
-        return 0
-    with open(path) as handle:
-        return int(json.load(handle)['floor'])
-
-
-def save_floor(floor):
-    path = floor_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.part'
-    with open(tmp, 'w') as handle:
-        json.dump({'floor': int(floor)}, handle)
-        handle.write('\n')
-    os.replace(tmp, path)
-
-
-def reopen_at(floor, index, header):
-    """Reopen three tiles before the unfinished atlases, staying inside the row."""
-    if floor >= NX * NY:
-        return None
-    start = max((floor // NX) * NX, max(0, floor - 3))
-    if start and header is not None and start in index:
-        return start, index[start]
-    return 0, 0
 
 
 def repack_tile(header, body, x0, y0, width, height):
@@ -1308,10 +1263,17 @@ def rss_mb():
 
 
 def run_stream():
-    east, north = load_shift()
-    print(f'shift {east:.0f} m east, {north:.0f} m north', flush=True)
     out = os.path.join(BUILD, 'out', 't')
     work = os.path.join(BUILD, 'src', 'kaguya-work')
+    os.makedirs(out, exist_ok=True)
+    shifts = os.path.join(BUILD, 'out', 'kaguya-shift.txt')
+    print(f'source {URL}', flush=True)
+    print(f'{write_shift_map(shifts)} source tiles shifted, {WORKERS} workers, {GROK_THREADS} decoder threads', flush=True)
+    with worker_pool(WORKERS) as pool:
+        stream_tiles(pool, out, work, shifts)
+
+
+def stream_tiles(pool, out, work, shifts):
     free = shutil.disk_usage(out).free
     print(f'free disk {free / 1e9:.0f} GB', flush=True)
     if free < 40 * 10 ** 9:
@@ -1367,7 +1329,7 @@ def run_stream():
     if tx > 0 and ingested_through >= 0:
         print(f'rebuilding row {ty} overlap before column {tx}', flush=True)
         fill_overlap(work, 'next.raw', ty, 0, tx, index, header)
-    packer = Packer(out, decimate=existing == 0, scratch=os.path.join(work, 'atlases'))
+    packer = Packer(out, os.path.join(work, 'atlases'), pool)
     if ingested_through >= 0:
         restored = packer.restore(manifest['open'])
         # Cells already in an open atlas are done. Only sealed atlases used to count,
@@ -1377,7 +1339,9 @@ def run_stream():
         print(f'restored {restored} open atlases', flush=True)
     window = Window(work)
     window.preload_top(ty)
-    queue = Queue(maxsize=1)
+    # Reading, decoding and sampling overlap, each one tile ahead of the next.
+    fetched = Queue(maxsize=1)
+    decoded = Queue(maxsize=1)
 
     def note(tile_index, file_offset):
         if index.get(tile_index) == file_offset:
@@ -1388,111 +1352,78 @@ def run_stream():
     def produce():
         try:
             for item in iter_tiles(URL, work, offset, header if offset else None, note, index):
-                queue.put(item)
-            queue.put(None)
+                fetched.put(item)
+            fetched.put(None)
         except Exception as exc:
-            queue.put(exc)
+            fetched.put(exc)
+
+    def decode():
+        while True:
+            item = fetched.get()
+            if item is None or isinstance(item, Exception):
+                decoded.put(item)
+                return
+            index_i, tx_i, ty_i, width, height, path = item
+            raw_path = path + '.raw'
+            began = time.time()
+            try:
+                if index_i >= start:
+                    decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
+                os.remove(path)
+            except Exception as exc:
+                decoded.put(exc)
+                return
+            if index_i >= start:
+                decoded.put((index_i, tx_i, ty_i, width, height, raw_path, time.time() - began))
 
     threading.Thread(target=produce, daemon=True).start()
+    threading.Thread(target=decode, daemon=True).start()
     t0 = time.time()
     try:
         while True:
-            item = queue.get()
+            item = decoded.get()
             if item is None:
                 break
             if isinstance(item, Exception):
                 raise item
-            index_i, tx_i, ty_i, width, height, path = item
-            if index_i < start:
-                os.remove(path)
-                continue
-            raw_path = path + '.raw'
+            index_i, tx_i, ty_i, width, height, raw_path, took = item
             started = time.time()
-            decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
-            os.remove(path)
             window.add(tx_i, ty_i, width, height, raw_path)
             if index_i <= ingested_through:
                 print(
-                    f'tile {index_i} ({tx_i},{ty_i}) window only  {time.time() - started:.0f}s'
+                    f'tile {index_i} ({tx_i},{ty_i}) window only  decode {took:.0f}s'
                     f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB',
                     flush=True,
                 )
             else:
                 tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
-                hits = ingest(window.planes(), tiles, done, packer, east, north, index_i)
+                hits = ingest(pool, window.planes(), tiles, done, packer, shifts, index_i)
+                packer.flush()
                 # Atlas pages are written back lazily. Sync them once per tile, before the
                 # manifest says this tile is done, instead of once per image.
                 os.sync()
                 save_manifest(index_i, packer.open_state())
-                packer.poll()
                 gb = ' '.join(f'{packer.bytes[face] / 1e9:.2f}' for face in range(6))
                 print(
-                    f'tile {index_i} ({tx_i},{ty_i}) hits {hits}/{len(tiles)}  {time.time() - started:.0f}s'
+                    f'tile {index_i} ({tx_i},{ty_i}) hits {hits}/{len(tiles)}  decode {took:.0f}s  sample {time.time() - started:.0f}s'
                     f'  total {time.time() - t0:.0f}s  rss {rss_mb()} MB  GB {gb}',
                     flush=True,
                 )
             if tx_i == NX - 1:
                 if ty_i == 0:
-                    polar_pass(window, done, packer, east, north, True)
+                    polar_pass(pool, window, done, packer, shifts, True)
                 window.finish_row(ty_i)
                 covered = [int(done[face].sum()) for face in range(6)]
                 print(f'row {ty_i} done, tiles per face {covered}', flush=True)
-        polar_pass(window, done, packer, east, north, False)
+        polar_pass(pool, window, done, packer, shifts, False)
     finally:
-        packer.close()
+        packer.flush()
     # The south cap is drawn after the last tile's manifest. Record it before finishing.
     save_manifest(NX * NY - 1, packer.open_state())
     covered = [int(done[face].sum()) for face in range(6)]
     print(f'sampled tiles per face {covered}', flush=True)
     print('bytes GB ' + ' '.join(f'{packer.bytes[face] / 1e9:.3f}' for face in range(6)), flush=True)
     finish(out, work)
-
-
-def measure(j2k, tx, ty, lat, lon, half_deg=0.3):
-    """Phase-correlate ortho gradients with an SLDEM hillshade and print the shift."""
-    from sldem import Lola, Sldem
-    half = int(round(half_deg / PX))
-    width = min(TILE_W, XSIZE - tx * TILE_W)
-    col = int(round((lon + 180.0) / PX - 0.5)) - tx * TILE_W
-    row = int(round((90.0 - lat) / PX - 0.5)) - ty * TILE_H
-    if col - half < 0 or row - half < 0 or col + half > width or row + half > min(TILE_H, YSIZE - ty * TILE_H):
-        raise SystemExit(f'window of {half_deg}° does not fit in tile {tx},{ty} at {lat},{lon}')
-    image = decode_rows(
-        j2k, width, row - half, row + half, tx * TILE_W, ty * TILE_H,
-    )[:, col - half:col + half].astype(np.float32)
-    root = os.path.join(BUILD, 'src')
-    dem_src = Sldem(os.path.join(root, 'sldem2015'), Lola(os.path.join(root, 'lola', 'ldem_128.img')))
-    lats = lat + (half - np.arange(image.shape[0]) - 0.5) * PX
-    lons = lon + (np.arange(image.shape[1]) - half + 0.5) * PX
-    lat_g, lon_g = np.meshgrid(lats, lons, indexing='ij')
-    dem = np.asarray(dem_src.metres(lat_g, lon_g, 40.0), np.float32)
-    ortho_g = np.hypot(*np.gradient(image))
-    dem_g = np.hypot(*np.gradient(dem))
-    ortho_g = (ortho_g - ortho_g.mean()) / (ortho_g.std() + 1e-6)
-    dem_g = (dem_g - dem_g.mean()) / (dem_g.std() + 1e-6)
-    spec = np.fft.rfft2(ortho_g) * np.conj(np.fft.rfft2(dem_g))
-    spec /= np.abs(spec) + 1e-9
-    corr = np.fft.fftshift(np.fft.irfft2(spec, s=ortho_g.shape))
-    cy, cx = corr.shape[0] // 2, corr.shape[1] // 2
-    radius = min(cy - 1, int(round(8000 / (M_PER_DEG * PX))))
-    sub = corr[cy - radius:cy + radius + 1, cx - radius:cx + radius + 1].copy()
-    peak = np.unravel_index(int(sub.argmax()), sub.shape)
-    dy, dx = int(peak[0] - radius), int(peak[1] - radius)
-    score = float(sub[peak])
-    sub[max(0, peak[0] - 4):peak[0] + 5, max(0, peak[1] - 4):peak[1] + 5] = -1
-    second = float(sub.max())
-    east = dx * PX * M_PER_DEG * np.cos(np.radians(lat))
-    north = -dy * PX * M_PER_DEG
-    print(
-        f'lat {lat:.2f} lon {lon:.2f}  {dx} px / {east:.0f} m east, {-dy} px / {north:.0f} m north'
-        f'  score {score:.4f} second {second:.4f} ratio {score / (second + 1e-9):.2f}'
-    )
-    os.makedirs('/tmp/kaguya-measure', exist_ok=True)
-    Image.fromarray(np.clip(image, 0, 255).astype(np.uint8)).save(f'/tmp/kaguya-measure/ortho-{lat:.1f}.png')
-    shade = dem_g - dem_g.min()
-    shade = (255 * shade / (shade.max() + 1e-6)).astype(np.uint8)
-    Image.fromarray(shade).save(f'/tmp/kaguya-measure/relief-{lat:.1f}.png')
-    return east, north, score, second
 
 
 def self_test():
@@ -1523,7 +1454,7 @@ def self_test():
     ref = np.clip(np.rint(a + (b - a) * fc + ((c + (d - c) * fc) - (a + (b - a) * fc)) * fr), 0, 255).astype(np.uint8)
     got = dict(sample_batch([{
         'path': path, 'width': width, 'height': height, 'col0': c0, 'row0': r0,
-    }], [(face, x, y), (2, 10, 10)], 0.0, 0.0))
+    }], [(face, x, y), (2, 10, 10)], '-'))
     if (face, x, y) not in got or (2, 10, 10) in got:
         raise SystemExit('sampler coverage check failed')
     diff = np.abs(got[(face, x, y)].astype(np.int16) - ref.astype(np.int16))
@@ -1543,11 +1474,13 @@ def self_test():
     root = os.path.join(BUILD, 'kaguya-packer-test')
     scratch = os.path.join(root, 'scratch')
     shutil.rmtree(root, ignore_errors=True)
-    packer = Packer(root, decimate=False, scratch=scratch)
-    for ty in range(8):
-        for tx in range(8):
-            packer.add(1, tx, ty, np.full((P_IMG, P_IMG), 30 + tx + 8 * ty, np.uint8))
-    packer.close()
+    with worker_pool(2) as pool:
+        packer = Packer(root, scratch, pool)
+        for ty in range(8):
+            for tx in range(8):
+                draw_cell(scratch, 1, tx, ty, np.full((P_IMG, P_IMG), 30 + tx + 8 * ty, np.uint8))
+                packer.mark(1, tx, ty, 0)
+        packer.flush()
     atlas = np.asarray(Image.open(os.path.join(root, 'g', '1_0_0.webp')).convert('L'))
     cell_x, cell_y = 3, 5
     cx, cy = cell_x, 7 - cell_y
@@ -1558,26 +1491,85 @@ def self_test():
     if os.listdir(scratch):
         raise SystemExit('atlas scratch was not removed')
     shutil.rmtree(root)
-    resume_test()
+    shift_test()
+    with worker_pool(2) as pool:
+        resume_test(pool)
     print('kaguya self-test ok')
 
 
-def resume_test():
+def shift_test():
+    """The sampler must undo a different offset in each JAXA tile, with a hard step at the edge."""
+    from cube import dir_to_latlon, st_to_dir, tile_st
+    cell = 3.0 / PX
+    tiles = [(0, 530, 530), (0, 546, 530), (0, 546, 512), (0, 530, 511)]  # inside, on lon 3, on a corner, on lat 0
+    offsets = np.zeros((60, 120, 2))
+    offsets[29, 60] = 300, -400   # lat 0..3, lon 0..3
+    offsets[29, 61] = -250, 150   # lat 0..3, lon 3..6
+    offsets[30, 60] = -100, -50   # lat -3..0
+    offsets[30, 61] = 420, 60
+    text = os.path.join(BUILD, 'kaguya-shift-test.txt')
+    np.savetxt(text, offsets.reshape(60, 240), fmt='%.1f')
+    path = os.path.join(BUILD, 'kaguya-shift-test.raw')
+    metre = 1.0 / (2 * np.pi * 1737400.0 / 360.0 * PX)
+    crossed = 0
+    for face, x, y in tiles:
+        lat, lon = dir_to_latlon(st_to_dir(face, *tile_st(FINE, x, y, P_IMG)))
+        col, row = (lon + 180.0) / PX - 0.5, (90.0 - lat) / PX - 0.5
+        c0, r0 = int(col.min()) - 400, int(row.min()) - 400
+        width, height = int(col.max()) + 400 - c0, int(row.max()) + 400 - r0
+        # Smooth in both directions, so a sample tells where it came from.
+        cc, rr = np.arange(width) + c0, (np.arange(height) + r0)[:, None]
+        plane = np.rint(127 + 60 * np.sin(cc / 40.0) + 60 * np.sin(rr / 47.0)).astype(np.uint8)
+        plane.tofile(path)
+
+        def cell_index(c, r):
+            return np.floor((r + 0.5) / cell).astype(int), np.floor((c + 0.5) / cell).astype(int)
+
+        def moved(c, r, index):
+            east, north = np.moveaxis(offsets[index], -1, 0)
+            return c + east * metre / np.cos(np.radians(90.0 - (r + 0.5) * PX)), r - north * metre
+
+        here = cell_index(col, row)
+        c1, r1 = moved(col, row, here)
+        there = cell_index(c1, r1)
+        c2, r2 = moved(col, row, there)
+        left = (there[0] != here[0]) | (there[1] != here[1])
+        back = cell_index(c2, r2)
+        use = left & (back[0] == there[0]) & (back[1] == there[1])
+        c, r = np.where(use, c2, c1), np.where(use, r2, r1)
+        crossed += int(use.sum())
+        want = 127 + 60 * np.sin(c / 40.0) + 60 * np.sin(r / 47.0)
+        got = dict(sample_batch([{
+            'path': path, 'width': width, 'height': height, 'col0': c0, 'row0': r0,
+        }], [(face, x, y)], text))
+        if (face, x, y) not in got:
+            raise SystemExit(f'shifted tile {face},{x},{y} was not sampled')
+        # A pixel exactly on the edge may round either way.
+        bad = float((np.abs(got[(face, x, y)] - want) > 2.0).mean())
+        if bad > 0.001:
+            raise SystemExit(f'shifted tile {face},{x},{y} has {bad:.2%} wrong pixels')
+    if not crossed:
+        raise SystemExit('the shift test never crossed a JAXA tile edge')
+    os.remove(path)
+    os.remove(text)
+
+
+def resume_test(pool):
     """A resumed run must not count a cell twice, and leftovers must seal without undrawn cells."""
     root = os.path.join(BUILD, 'kaguya-resume-test')
     scratch = os.path.join(root, 'scratch')
     shutil.rmtree(root, ignore_errors=True)
     cells = [(x, y) for y in range(8) for x in range(8)]
-    packer = Packer(root, decimate=False, scratch=scratch)
+    packer = Packer(root, scratch, pool)
     for x, y in cells[:40]:
-        packer.add(2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8), 5)
+        draw_cell(scratch, 2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8))
+        packer.mark(2, x, y, 5)
     state = packer.open_state()
-    packer.close()
     # A manifest from before the mask existed: the restore reads the cells from the pixels.
     for entry in state:
         del entry['mask']
     done, _ = load_done(root)
-    packer = Packer(root, decimate=False, scratch=scratch)
+    packer = Packer(root, scratch, pool)
     packer.restore(state)
     for face, x, y in packer.painted():
         done[face, x, y] = 1
@@ -1585,10 +1577,11 @@ def resume_test():
         raise SystemExit(f'restore marked {int(done[2].sum())} cells done, wanted 40')
     # The next source tile overlaps the last 8 cells drawn, then brings 16 more.
     for x, y in cells[32:56]:
-        packer.add(2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8), 6)
+        draw_cell(scratch, 2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8))
+        packer.mark(2, x, y, 6)
+    packer.flush()
     if os.path.isfile(os.path.join(root, 'g', '2_0_0.webp')):
         raise SystemExit('an atlas sealed before all 64 cells were drawn')
-    packer.close()
     # An atlas sealed early by the old count: its top row black, those cells left in scratch.
     early = np.full((8 * P_IMG, 8 * P_IMG), 90, np.uint8)
     atlas_cells(early)[7, :] = 0
@@ -1622,64 +1615,10 @@ def resume_test():
     shutil.rmtree(root)
 
 
-def smoke():
-    """Decode a short strip of the northwest tile and check one sampled cube tile against it."""
-    j2k = os.path.join(BUILD, 'src', 'kaguya-tile0.j2k')
-    y0, y1 = 150000, 152000
-    width = TILE_W
-    raw_path = os.path.join(BUILD, 'kaguya-smoke.raw')
-    image = decode_rows(j2k, width, y0, y1)
-    image.tofile(raw_path)
-    done = np.ones((6, 1 << FINE, 1 << FINE), np.uint8)
-    # Open a band of face 2 (far side, lon near 180) so the sampler has something to find.
-    done[:, :, :] = 1
-    tiles = candidates(0, y0, width, y1 - y0, np.zeros_like(done))
-    hits = list(sample_batch([{
-        'path': raw_path, 'width': width, 'height': y1 - y0, 'col0': 0, 'row0': y0,
-    }], tiles[:4000], 0.0, 0.0))
-    if not hits:
-        raise SystemExit(f'smoke sampled nothing from {len(tiles)} candidates')
-    (face, x, y), img = hits[0]
-    from cube import dir_to_latlon, st_to_dir, tile_st
-    s_grid, t_grid = tile_st(10, x, y, P_IMG)
-    lat, lon = dir_to_latlon(st_to_dir(face, s_grid, t_grid))
-    col = (lon + 180.0) / PX - 0.5
-    row = (90.0 - lat) / PX - 0.5
-    worst = 0.0
-    for py, px in ((0, 0), (P_IMG // 2, P_IMG // 2), (P_IMG - 1, P_IMG - 1)):
-        c = col[py, px]
-        r = row[py, px] - y0
-        c0i, r0i = int(np.floor(c)), int(np.floor(r))
-        fc, fr = c - c0i, r - r0i
-        a = float(image[r0i, c0i])
-        b = float(image[r0i, min(c0i + 1, width - 1)])
-        c_ = float(image[min(r0i + 1, image.shape[0] - 1), c0i])
-        d = float(image[min(r0i + 1, image.shape[0] - 1), min(c0i + 1, width - 1)])
-        ref = a + (b - a) * fc
-        ref = ref + (c_ + (d - c_) * fc - ref) * fr
-        worst = max(worst, abs(int(img[py, px]) - ref))
-    if worst > 1.5:
-        raise SystemExit(f'smoke pixel error {worst:.1f}')
-    os.remove(raw_path)
-    print(f'smoke ok, {len(hits)} tiles, max error {worst:.2f} DN, face {face} {x},{y}')
-
-
 def main():
     args = sys.argv[1:]
     if args == ['--self-test']:
         self_test()
-        return
-    if args == ['--smoke']:
-        smoke()
-        return
-    if args and args[0] == '--measure':
-        j2k, tx, ty, lat, lon = args[1], int(args[2]), int(args[3]), float(args[4]), float(args[5])
-        half = float(args[6]) if len(args) > 6 else 0.3
-        measure(j2k, tx, ty, lat, lon, half)
-        return
-    if args and args[0] == '--apply-shift':
-        save_shift(float(args[1]), float(args[2]), args[3] if len(args) > 3 else '')
-        print(f'wrote {shift_path()}')
         return
     run_stream()
 

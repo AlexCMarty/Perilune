@@ -1,7 +1,7 @@
 /* Sample cube-sphere imagery tiles out of raw uint8 raster planes.
  *
  * stdin:
- *   <east_m> <north_m>
+ *   <shift map path, or - for none>
  *   <nplanes>
  *   <path> <width> <height> <col0> <row0>     repeated nplanes times
  *   <ntiles>
@@ -12,6 +12,12 @@
  *
  * Coordinates match pipeline/cube.py. Source pixels are the Kaguya ortho:
  * longitude -180 + (col+0.5)*PX, latitude 90 - (row+0.5)*PX.
+ *
+ * The mosaic is made of 3x3 degree JAXA tiles, each with its own position error.
+ * The shift map is text: CELLS_LAT * CELLS_LON pairs of east and north metres,
+ * from the north-west tile, row by row. A pair says how far east and north of its
+ * true place the mosaic shows the ground, so the sampler looks that far away.
+ * Offsets step at a tile edge and are never blended across it.
  */
 #include <fcntl.h>
 #include <math.h>
@@ -28,6 +34,10 @@
 #define XSIZE 1474593
 #define PX 0.000244135
 #define M_PER_DEG (2.0 * M_PI * 1737400.0 / 360.0)
+#define CELL_DEG 3.0
+#define CELLS_LAT 60
+#define CELLS_LON 120
+#define CELL_PX (CELL_DEG / PX)
 
 static const double FACES[6][3][3] = {
     {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
@@ -46,7 +56,8 @@ typedef struct {
 
 static Plane planes[8];
 static int nplanes;
-static double east_m, north_m;
+static double shift_east[CELLS_LAT][CELLS_LON], shift_north[CELLS_LAT][CELLS_LON]; /* m */
+static double max_shift; /* source rows */
 static int pix[64], ns;
 static int seg0[P], seg1[P];
 static double frac[P];
@@ -69,14 +80,51 @@ static void init_grid(void) {
     }
 }
 
+/* Cosine of the latitude of a source row. Floored so a shift near a pole stays finite. */
+static double row_cos(double row) {
+    return fmax(cos((90.0 - (row + 0.5) * PX) * M_PI / 180.0), 0.05);
+}
+
+static int cell_of(double pos, int count) {
+    int cell = (int)floor((pos + 0.5) / CELL_PX);
+    return cell < 0 ? 0 : cell >= count ? count - 1 : cell;
+}
+
+static int col_cell(double col) {
+    if (col < -0.5) col += XSIZE;
+    if (col >= XSIZE - 0.5) col -= XSIZE;
+    return cell_of(col, CELLS_LON);
+}
+
+static void add_shift(int cy, int cx, double coslat, double *col, double *row) {
+    *col += shift_east[cy][cx] / (M_PER_DEG * PX * coslat);
+    *row -= shift_north[cy][cx] / (M_PER_DEG * PX);
+}
+
+/* Move a ground position to where the mosaic shows it, choosing between two JAXA
+ * tiles near an edge. A tile is right when the moved position is still inside it.
+ * Where tiles were pulled apart neither is, and the tile under the ground wins. */
+static void shift_pixel(double *col, double *row) {
+    int cy = cell_of(*row, CELLS_LAT), cx = col_cell(*col);
+    double coslat = row_cos(*row);
+    double c = *col, r = *row;
+    add_shift(cy, cx, coslat, &c, &r);
+    int ny = cell_of(r, CELLS_LAT), nx = col_cell(c);
+    if (ny != cy || nx != cx) {
+        double c2 = *col, r2 = *row;
+        add_shift(ny, nx, coslat, &c2, &r2);
+        if (cell_of(r2, CELLS_LAT) == ny && col_cell(c2) == nx) {
+            c = c2;
+            r = r2;
+        }
+    }
+    *col = c;
+    *row = r;
+}
+
 static void lonlat_to_colrow(double lon, double lat, double *col, double *row) {
-    double lat2 = lat + north_m / M_PER_DEG;
-    double lon2 = lon + east_m / (M_PER_DEG * fmax(cos(lat * M_PI / 180.0), 0.05));
-    lon2 = fmod(lon2 + 180.0, 360.0);
-    if (lon2 < 0) lon2 += 360.0;
-    lon2 -= 180.0;
-    *col = (lon2 + 180.0) / PX - 0.5;
-    *row = (90.0 - lat2) / PX - 0.5;
+    *col = (lon + 180.0) / PX - 0.5;
+    *row = (90.0 - lat) / PX - 0.5;
 }
 
 static void st_to_colrow(int face, double s, double t, double *col, double *row) {
@@ -105,10 +153,12 @@ static int bbox_hits(double c0, double c1, double r0, double r1) {
         r0 = r1;
         r1 = tmp;
     }
-    c0 -= 16.0;
-    c1 += 16.0;
-    r0 -= 16.0;
-    r1 += 16.0;
+    double pad_r = 16.0 + max_shift;
+    double pad_c = 16.0 + max_shift / fmin(row_cos(r0), row_cos(r1));
+    c0 -= pad_c;
+    c1 += pad_c;
+    r0 -= pad_r;
+    r1 += pad_r;
     for (int i = 0; i < nplanes; i++) {
         Plane *p = &planes[i];
         if (r1 < p->row0 || r0 >= p->row0 + p->height) continue;
@@ -221,7 +271,23 @@ static int emit_tile(int face, int x, int y, uint8_t *out) {
         }
     }
     if (!wrap && !bbox_hits(cmin - 4.0, cmax + 4.0, rmin - 4.0, rmax + 4.0)) return 0;
-    if (!wrap && cmin > 1.0 && cmax < XSIZE - 3.0) {
+    /* Away from a JAXA tile edge one offset serves the whole cube tile. */
+    double reach_c = max_shift / fmin(row_cos(rmin), row_cos(rmax)) + 2.0;
+    int cy = cell_of(rmin - max_shift - 2.0, CELLS_LAT), cx = col_cell(cmin - reach_c);
+    int whole = !wrap && cmax - cmin < CELL_PX && cy == cell_of(rmax + max_shift + 2.0, CELLS_LAT) &&
+                cx == col_cell(cmax + reach_c);
+    if (whole) {
+        cmin = rmin = 1e300;
+        cmax = rmax = -1e300;
+        for (int i = 0; i < ns * ns; i++) {
+            add_shift(cy, cx, row_cos(rowc[i]), &colc[i], &rowc[i]);
+            cmin = fmin(cmin, colc[i]);
+            cmax = fmax(cmax, colc[i]);
+            rmin = fmin(rmin, rowc[i]);
+            rmax = fmax(rmax, rowc[i]);
+        }
+    }
+    if (whole && cmin > 1.0 && cmax < XSIZE - 3.0) {
         for (int i = 0; i < nplanes; i++) {
             Plane *p = &planes[i];
             if (cmin - 2.0 < p->col0 || cmax + 2.0 >= p->col0 + p->width) continue;
@@ -277,6 +343,7 @@ static int emit_tile(int face, int x, int y, uint8_t *out) {
                 b = rowc[r1 * ns + c0] * (1.0 - fx) + rowc[r1 * ns + c1] * fx;
                 row = a * (1.0 - fy) + b * fy;
             }
+            if (!whole) shift_pixel(&col, &row);
             if (!sample_bilinear(col, row, &out[ypix * P + xpix])) return 0;
         }
     }
@@ -294,10 +361,25 @@ static void map_plane(const char *path, int width, int height, int col0, int row
     planes[nplanes++] = (Plane){data, width, height, col0, row0, bytes};
 }
 
+static void load_shifts(const char *path) {
+    if (strcmp(path, "-") == 0) return;
+    FILE *handle = fopen(path, "r");
+    if (!handle) die(path);
+    for (int y = 0; y < CELLS_LAT; y++) {
+        for (int x = 0; x < CELLS_LON; x++) {
+            if (fscanf(handle, "%lf %lf", &shift_east[y][x], &shift_north[y][x]) != 2) die("shift map is short");
+            double reach = hypot(shift_east[y][x], shift_north[y][x]) / (M_PER_DEG * PX);
+            if (reach > max_shift) max_shift = reach;
+        }
+    }
+    fclose(handle);
+}
+
 int main(void) {
     init_grid();
     char path[1024];
-    if (scanf("%lf %lf", &east_m, &north_m) != 2) die("shift");
+    if (scanf("%1023s", path) != 1) die("shift map");
+    load_shifts(path);
     int np = 0;
     if (scanf("%d", &np) != 1) die("nplanes");
     for (int i = 0; i < np; i++) {
