@@ -88,7 +88,7 @@ python3 upload_r2.py            # needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCO
 
 `fetch_sldem.py` needs curl. `sldem.py` needs GDAL with the OpenJPEG driver. A missing level 7 or 8 atlas does not fail the tile: the viewer keeps the coarser elevation and lets procedural craters fill the gap.
 
-Imagery levels 7–10 are the Kaguya Terrain Camera ortho mosaic (simulated overhead sun, 4096 px/degree, about 7.4 m). The mosaic is not on the LOLA control network, so a measured east/north shift in metres can be stored at `$PERILUNE_BUILD/out/kaguya-shift.json` before tiling. Pixels that are 0 in the ortho are filled from the level-6 WAC atlases. The script streams the 195 GB JPEG2000 and writes 8×8 WebP atlases beside the elevation PNGs (`t/d`, `t/e`) plus imagery-only `t/f` and `t/g`. Re-running skips atlases already written. `upload_r2.py --over-free` sends them; the imagery is larger than the R2 free storage tier.
+Imagery levels 7–10 are the Kaguya Terrain Camera ortho mosaic (simulated overhead sun, 4096 px/degree, about 7.4 m). The mosaic is made of 3° JAXA tiles that are not on the LOLA control network: most sit 200–500 m from their true place, a few over 2 km. `pipeline/kaguya-shift.json` holds one measured east/north offset per tile, and the sampler undoes it. Pixels that are 0 in the ortho are filled from the level-6 WAC atlases. The script streams the 195 GB JPEG2000, or reads a local copy named by `KAGUYA_SOURCE`, and writes 8×8 WebP atlases beside the elevation PNGs (`t/d`, `t/e`) plus imagery-only `t/f` and `t/g`. Re-running skips atlases already written. `upload_r2.py --over-free` sends them; the imagery is larger than the R2 free storage tier.
 
 ```sh
 # OpenJPEG 2.5.4, not the distro 2.5.0: precincts are aligned to the full mosaic,
@@ -98,13 +98,23 @@ cc -O2 -I$OPENJPEG_ROOT/src/lib/openjp2 -I$OPENJPEG_ROOT/build/src/lib/openjp2 \
   -o $PERILUNE_BUILD/kaguya_strip pipeline/kaguya_strip.c \
   $OPENJPEG_ROOT/build/bin/libopenjp2.a -lm -lpthread
 cc -O2 -o $PERILUNE_BUILD/kaguya_sample pipeline/kaguya_sample.c -lm
-python3 kaguya.py --measure tile.j2k tx ty lat lon   # optional, prints a shift
+python3 kaguya.py --self-test
 python3 kaguya_supervise.py   # runs kaguya.py and restarts it after a crash
 ```
 
 `kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases and the open-atlas files are the checkpoint. A byte index lets the next attempt reopen a few tiles before the last finished one instead of re-reading the whole 195 GB file. A stream that loses sync reopens the current tile. A decoder strip that runs out of memory, or runs longer than five minutes, is split and retried. The supervisor's quiet limit is 30 minutes of running time, so a clock step does not count as a stall. Overlap strips are repacked as single tiles on the mosaic grid.
 
-`kaguya.py` needs curl, NumPy, and Pillow, plus either Grok or an OpenJPEG 2.5.4 static library. Extracted tiles keep their column and row on the mosaic canvas; resetting that origin to zero makes every packet header parse wrong.
+`kaguya.py` needs curl, NumPy, and Pillow, plus either Grok or an OpenJPEG 2.5.4 static library. Extracted tiles keep their column and row on the mosaic canvas; resetting that origin to zero makes every packet header parse wrong. Sampling runs on `KAGUYA_WORKERS` processes and decoding on `KAGUYA_GROK_THREADS` threads; both default from the CPU count.
+
+`kaguya_align.py` compares built level-7 imagery with the level-8 elevation tiles. It also needs SciPy.
+
+```sh
+python3 kaguya_align.py measure $PERILUNE_BUILD/out/t residual.npy   # every 3° tile
+python3 kaguya_align.py check residual.npy                           # exit 1 if misaligned
+python3 kaguya_align.py map residual.npy --add                       # refine kaguya-shift.json, then rebuild
+```
+
+To build unattended on a rented Ubuntu 24.04 x86-64 machine (16 cores, 64 GB of memory, 500 GB of disk), run `sudo pipeline/vm_build.sh install`. It installs what it needs, downloads the mosaic, builds, checks the alignment, and powers the machine off when it finishes or gives up. `pipeline/vm_build.sh status` shows progress. It never uploads.
 
 ## Credits
 

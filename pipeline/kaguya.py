@@ -283,12 +283,14 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None, offsets=None
                 if yielded:
                     yield yielded
                 parts = bytearray()
+            if isot != current:
+                # Counted per source tile, so damage in the source ends the run.
+                resyncs = 0
             current = isot
             part = bytearray(stream.blob[:psot])
             del stream.blob[:psot]
             part[4:6] = b'\x00\x00'
             parts += part
-            resyncs = 0
         yielded = emit(current)
         if yielded:
             yield yielded

@@ -2,17 +2,20 @@
 
 Written 2026-12-15 by Claude for the next Claude session. Read this whole file first.
 
-## Update 2026-12-21
+## Update 2026-12-21 (read this; it replaces the plan and VM sections below)
 
-- Decision: route (b), a corrected rebuild on an AWS VM (`m7a.4xlarge`, us-west-2, on demand). Nothing is uploaded yet.
-- The misregistration was re-measured independently at 56 sites, with WAC as a control. The Kaguya median offset
-  against the elevation is about 280 m; WAC sits within about 135 m. At Tycho the fit to the terrain (R2) rises from
-  0.10 to 0.90 at the measured offset.
-- The error is in the source mosaic. The built tiles agree with the USGS 64 ppd copy to about 16 m at 10 of 12 sites
-  (the other two did not correlate), and the mosaic's metadata states 100-1000 m accuracy and no LOLA control.
-- The offset follows the side the image is lit from: morning areas sit west and north, evening areas east and south.
-  Expect a jump where the two meet.
-- `offset.py` refines a single light direction iteratively. A one-pass regression on both slopes gave stable results.
+- Route (b) was chosen: a corrected rebuild on an AWS VM. **Nothing is uploaded yet.**
+- **Cause.** The error is in the source. The mosaic is made of 3x3 degree JAXA tiles, each placed with its own error.
+  Offsets step at tile edges in longitude and are close to constant inside a tile. Typical size is 200-350 m, up to
+  about 550 m. The strip 105-102 W is about 2.2 km off between 42 S and 15 N, and a few other tiles are 2-3.6 km off.
+- **Fix.** `pipeline/kaguya-shift.json` holds one east/north offset per tile, measured against the elevation tiles by
+  `pipeline/kaguya_align.py`. The sampler undoes it. `kaguya.py --measure`, `--smoke` and the single global shift are gone.
+- **Ingest is parallel** (`KAGUYA_WORKERS`, `KAGUYA_GROK_THREADS`) and can read a local copy of the mosaic (`KAGUYA_SOURCE`).
+- **VM.** `pipeline/vm_build.sh` sets up an Ubuntu 24.04 machine, builds, measures the result against the terrain and
+  powers off. `$PERILUNE_BUILD/state` then says `aligned`, `misaligned` or `failed`. It never uploads.
+- The AWS account can only use EC2 in us-east-2 (Ohio). The source is downloaded there once.
+- Left to do: check the finished build, then steps 6-9 of the TODO list. The upload still needs the user's explicit OK.
+- `handoff/offset.py` refines a single light direction iteratively; `kaguya_align.py` replaces it.
 
 ## One-paragraph summary
 
