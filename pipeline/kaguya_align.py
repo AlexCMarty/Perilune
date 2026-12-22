@@ -34,10 +34,11 @@ from PIL import Image
 from scipy import fft, ndimage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cube import FACES, G_DEM, R_MOON
-from sample import BUILD
+from cube import FACES, G_DEM, R_MOON, latlon_to_dir
+from kaguya import SHIFT_MAP, atlas_path, read_webp
+from sample import BUILD, replacing
+from sldem import decode_planes
 
-SHIFT_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kaguya-shift.json')
 ELEVATION_URL = 'https://tiles.alexmarty.dev/t/e'
 SCRATCH = os.path.join(BUILD, 'align')
 CELL = 3                    # degrees per JAXA tile
@@ -84,7 +85,7 @@ def fetch_elevation(folder):
 
 def paste_image(job):
     tiles, face, bx, by = job
-    atlas = np.asarray(Image.open(os.path.join(tiles, 'd', f'{face}_{bx}_{by}.webp')).convert('L'))
+    atlas = read_webp(atlas_path(tiles, 7, face, bx, by))
     # Neighbouring cells repeat their shared edge.
     keep = np.r_[np.arange(8 * 384).reshape(8, 384)[:, :383].ravel(), 8 * 384 - 1]
     smooth = ndimage.gaussian_filter(atlas[np.ix_(keep, keep)].astype(np.float32), 0.8)[::IMG_STEP, ::IMG_STEP]
@@ -96,16 +97,14 @@ def paste_image(job):
 
 def paste_elevation(job):
     folder, face, bx, by = job
-    atlas = np.asarray(Image.open(os.path.join(folder, f'{face}_{bx}_{by}.png'))).astype(np.int32)
+    atlas = np.asarray(Image.open(os.path.join(folder, f'{face}_{bx}_{by}.png')))
     out = np.load(mosaic_path(face, 'dem'), mmap_mode='r+')
     row0, col0 = (31 - by) * DEM_ATLAS, bx * DEM_ATLAS
     for r in range(8):
         for c in range(8):
             pair = atlas[r * 2 * G_DEM:(r + 1) * 2 * G_DEM, c * G_DEM:(c + 1) * G_DEM]
-            word = (pair[:G_DEM] << 8) | pair[G_DEM:]
-            tile = np.where(word & 1, -((word + 1) >> 1), word >> 1).cumsum(0).cumsum(1)
             row, col = row0 + r * (G_DEM - 1), col0 + c * (G_DEM - 1)
-            out[row:row + G_DEM, col:col + G_DEM] = tile
+            out[row:row + G_DEM, col:col + G_DEM] = decode_planes(pair)
 
 
 def build_mosaics(pool, tiles, elevation):
@@ -131,8 +130,7 @@ def bilinear(grid, row, col):
 
 def sample_faces(lat, lon):
     """Image and elevation at a grid of positions."""
-    la, lo = np.radians(lat), np.radians(lon)
-    direction = np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], -1)
+    direction = latlon_to_dir(lat, lon)
     along = direction @ BASIS[:, 0].T
     nearest = along.argmax(-1)
     out = {kind: np.zeros(lat.shape, np.float32) for kind in ('img', 'dem')}
@@ -290,11 +288,10 @@ def make_map(rows, add):
 
 def save_map(offsets):
     lines = ',\n'.join('  ' + json.dumps([[int(round(e)), int(round(n))] for e, n in row], separators=(',', ':')) for row in offsets)
-    with open(SHIFT_MAP + '.part', 'w') as handle:
+    with replacing(SHIFT_MAP) as handle:
         handle.write('{\n"about": "Metres east and north each 3 degree Kaguya mosaic tile is displaced. '
                      'Rows run north to south from 90N, columns east from 180W. Written by kaguya_align.py.",\n'
                      f'"offsets_m": [\n{lines}\n]\n}}\n')
-    os.replace(SHIFT_MAP + '.part', SHIFT_MAP)
 
 
 def check(rows):

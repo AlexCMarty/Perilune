@@ -102,12 +102,7 @@ run() {
         # The machine boots with whatever this lock says; a power cut leaves a stale one.
         rm -f "$KAGUYA_LOCK"
         python3 "$HERE/kaguya_supervise.py" || { finish failed; return; }
-        local folder want got
-        for folder in d:1536 e:6144 f:24576 g:98304; do
-            want=${folder#*:} got=$(find "$PERILUNE_BUILD/out/t/${folder%:*}" -name '*.webp' | wc -l)
-            say "t/${folder%:*}: $got of $want atlases"
-            [ "$got" -eq "$want" ] || { finish failed; return; }
-        done
+        python3 "$HERE/kaguya.py" --check || { finish failed; return; }
         echo built >"$STATE"
     fi
     if ! python3 "$HERE/kaguya_align.py" measure "$PERILUNE_BUILD/out/t" "$PERILUNE_BUILD/residual.npy"; then

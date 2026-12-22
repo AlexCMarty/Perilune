@@ -30,13 +30,17 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sample import BUILD
+from cube import FOLDERS, MAX_DEM_LEVEL, MAX_IMG_LEVEL, MAX_WAC_LEVEL
+from sample import BUILD, replacing
 
 BUCKET = os.environ.get('PERILUNE_R2_BUCKET', 'perilune-tiles')
 FREE_STORAGE = 10 * 10**9
 FREE_CLASS_A = 1_000_000
 FREE_CLASS_B = 10_000_000
-IMAGE_CACHE = 'max-age=31536000'
+HEADERS = {
+    '.png': {'content-type': 'image/png'},
+    '.webp': {'content-type': 'image/webp', 'cache-control': 'max-age=31536000'},
+}
 WORKERS = int(os.environ.get('PERILUNE_R2_WORKERS', '32'))
 ATTEMPTS = 6
 local = threading.local()
@@ -48,7 +52,9 @@ class Refused(RuntimeError):
 
 def objects(root):
     found = []
-    for folder, exts in (('d', ('.png', '.webp')), ('e', ('.png', '.webp')), ('f', ('.webp',)), ('g', ('.webp',))):
+    for level in range(MAX_WAC_LEVEL + 1, max(MAX_DEM_LEVEL, MAX_IMG_LEVEL) + 1):
+        folder = FOLDERS[level]
+        exts = tuple(ext for ext, finest in (('.png', MAX_DEM_LEVEL), ('.webp', MAX_IMG_LEVEL)) if level <= finest)
         directory = os.path.join(root, folder)
         if not os.path.isdir(directory):
             continue
@@ -101,9 +107,7 @@ def send(url, access, secret, path, body, extra):
 def put(url, access, secret, path, key):
     with open(path, 'rb') as handle:
         body = handle.read()
-    extra = {'content-type': 'image/png'}
-    if key.endswith('.webp'):
-        extra = {'content-type': 'image/webp', 'cache-control': IMAGE_CACHE}
+    extra = HEADERS[os.path.splitext(key)[1]]
     for attempt in range(1, ATTEMPTS + 1):
         try:
             status, answer = send(url, access, secret, f'/{BUCKET}/{key}', body, extra)
@@ -121,9 +125,8 @@ def put(url, access, secret, path, key):
 
 
 def save(ledger_path, ledger):
-    with open(ledger_path + '.tmp', 'w') as handle:
+    with replacing(ledger_path) as handle:
         json.dump(ledger, handle)
-    os.replace(ledger_path + '.tmp', ledger_path)
 
 
 def main():
@@ -146,7 +149,7 @@ def main():
         total += size
         if ledger.get(key) == size:
             continue
-        pending.append((path, key, size))
+        pending.append((path, key))
     class_a = len(pending)
     print(f'atlases {len(found)}  stored {total / 1e9:.3f} GB of {FREE_STORAGE / 1e9:.0f} GB free storage')
     print(f'uploads {class_a} Class A of {FREE_CLASS_A} free  (Class B reads are the viewers, limit {FREE_CLASS_B})')
@@ -159,7 +162,7 @@ def main():
     url = endpoint(account)
 
     def one(item):
-        path, key, _size = item
+        path, key = item
         return key, put(url, access, secret, path, key)
 
     pool = ThreadPoolExecutor(max_workers=WORKERS)

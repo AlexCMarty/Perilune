@@ -127,9 +127,8 @@ static void lonlat_to_colrow(double lon, double lat, double *col, double *row) {
     *row = (90.0 - lat) / PX - 0.5;
 }
 
-static void st_to_colrow(int face, double s, double t, double *col, double *row) {
-    double a = tan(s * M_PI / 4.0);
-    double b = tan(t * M_PI / 4.0);
+/* a and b are the tangents of a face position's s and t. */
+static inline void tan_to_colrow(int face, double a, double b, double *col, double *row) {
     const double *n = FACES[face][0];
     const double *r = FACES[face][1];
     const double *u = FACES[face][2];
@@ -142,17 +141,12 @@ static void st_to_colrow(int face, double s, double t, double *col, double *row)
     lonlat_to_colrow(lon, lat, col, row);
 }
 
+static void st_to_colrow(int face, double s, double t, double *col, double *row) {
+    tan_to_colrow(face, tan(s * M_PI / 4.0), tan(t * M_PI / 4.0), col, row);
+}
+
+/* c0 <= c1 and r0 <= r1. */
 static int bbox_hits(double c0, double c1, double r0, double r1) {
-    if (c1 < c0) {
-        double tmp = c0;
-        c0 = c1;
-        c1 = tmp;
-    }
-    if (r1 < r0) {
-        double tmp = r0;
-        r0 = r1;
-        r1 = tmp;
-    }
     double pad_r = 16.0 + max_shift;
     double pad_c = 16.0 + max_shift / fmin(row_cos(r0), row_cos(r1));
     c0 -= pad_c;
@@ -238,9 +232,6 @@ static int emit_tile(int face, int x, int y, uint8_t *out) {
     double size = 2.0 / 1024.0;
     double s0 = -1.0 + x * size;
     double t0 = -1.0 + y * size;
-    const double *n = FACES[face][0];
-    const double *r = FACES[face][1];
-    const double *u = FACES[face][2];
     double colc[64 * 64], rowc[64 * 64];
     double aa[64], bb[64];
     for (int i = 0; i < ns; i++) {
@@ -252,14 +243,8 @@ static int emit_tile(int face, int x, int y, uint8_t *out) {
     double cmin = 1e300, cmax = -1e300, rmin = 1e300, rmax = -1e300;
     for (int iy = 0; iy < ns; iy++) {
         for (int ix = 0; ix < ns; ix++) {
-            double dx = n[0] + aa[ix] * r[0] + bb[iy] * u[0];
-            double dy = n[1] + aa[ix] * r[1] + bb[iy] * u[1];
-            double dz = n[2] + aa[ix] * r[2] + bb[iy] * u[2];
-            double inv = 1.0 / sqrt(dx * dx + dy * dy + dz * dz);
-            double lat = asin(fmax(-1.0, fmin(1.0, dz * inv))) * (180.0 / M_PI);
-            double lon = atan2(dy * inv, dx * inv) * (180.0 / M_PI);
             double col, row;
-            lonlat_to_colrow(lon, lat, &col, &row);
+            tan_to_colrow(face, aa[ix], bb[iy], &col, &row);
             colc[iy * ns + ix] = col;
             rowc[iy * ns + ix] = row;
             if (col < cmin) cmin = col;

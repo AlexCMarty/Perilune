@@ -100,6 +100,7 @@ cc -O2 -I$OPENJPEG_ROOT/src/lib/openjp2 -I$OPENJPEG_ROOT/build/src/lib/openjp2 \
 cc -O2 -o $PERILUNE_BUILD/kaguya_sample pipeline/kaguya_sample.c -lm
 python3 kaguya.py --self-test
 python3 kaguya_supervise.py   # runs kaguya.py and restarts it after a crash
+python3 kaguya.py --check     # counts the atlases, exit 1 if any are missing
 ```
 
 `kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases and the open-atlas files are the checkpoint. A byte index lets the next attempt reopen a few tiles before the last finished one instead of re-reading the whole 195 GB file. A stream that loses sync reopens the current tile. A decoder strip that runs out of memory, or runs longer than five minutes, is split and retried. The supervisor's quiet limit is 30 minutes of running time, so a clock step does not count as a stall. Overlap strips are repacked as single tiles on the mosaic grid.

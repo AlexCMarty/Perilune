@@ -1,7 +1,9 @@
+import contextlib
+import os
+
 import numpy as np
 from cube import *
 
-import os
 BUILD = os.environ.get('PERILUNE_BUILD', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build'))
 WAC_PATH = os.path.join(BUILD, 'src', 'Lunar_LRO_LROC-WAC_Mosaic_global_100m_June2013.tif')
 WAC_OFF = 874303
@@ -11,6 +13,15 @@ DEM_W, DEM_H = 46080, 23040
 
 _wac = None
 _dem = None
+
+
+@contextlib.contextmanager
+def replacing(path, mode='w'):
+    """Write a file beside `path` and move it there once complete, so a kill never leaves half of it."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + '.part', mode) as handle:
+        yield handle
+    os.replace(path + '.part', path)
 
 
 def wac():

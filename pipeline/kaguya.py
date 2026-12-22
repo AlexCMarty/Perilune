@@ -8,6 +8,7 @@ Each cube tile is WebP-packed 8×8, the same layout as level 6. Pixels that are
 
     python3 kaguya.py --self-test
     python3 kaguya.py                 # stream into $PERILUNE_BUILD/out/t
+    python3 kaguya.py --check         # count the atlases, exit 1 if any are missing
 
 The mosaic is not on the LOLA control network. Each 3x3 degree JAXA tile in it is
 off by up to several hundred metres. `kaguya-shift.json` holds one measured
@@ -27,6 +28,7 @@ ortho never reached come from WAC), repairs level-10 atlases that an older
 resume sealed with undrawn cells, and rebuilds levels 7-9 from level 10. Each of
 those steps keeps what it wrote, so re-running the script continues them.
 """
+import functools
 import json
 import os
 import shutil
@@ -42,8 +44,8 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cube import FACES, P_IMG
-from sample import BUILD
+from cube import FACES, FOLDERS as ALL_FOLDERS, MAX_IMG_LEVEL, MAX_WAC_LEVEL, P_IMG, latlon_to_dir, tile_st
+from sample import BUILD, replacing
 from tiler import assemble, smooth_decimate
 
 URL = 'https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/Lunar_Kaguya_TC_Ortho_Global_4096ppd_v02.jp2'
@@ -57,13 +59,11 @@ XSIZE, YSIZE = 1474593, 737297
 TILE_W, TILE_H = 20000, 204800
 NX = (XSIZE + TILE_W - 1) // TILE_W
 NY = (YSIZE + TILE_H - 1) // TILE_H
-FINE = 10
-COARSE = 7
-FOLDERS = {7: 'd', 8: 'e', 9: 'f', 10: 'g'}
-N_BUNDLE = 128  # level-10 bundles along one face edge
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WAC_DIR = os.path.join(ROOT, 't', 'c')
+FINE = MAX_IMG_LEVEL
+COARSE = MAX_WAC_LEVEL + 1
+FOLDERS = {level: ALL_FOLDERS[level] for level in range(COARSE, FINE + 1)}
 HERE = os.path.dirname(os.path.abspath(__file__))
+WAC_DIR = os.path.join(os.path.dirname(HERE), 't', ALL_FOLDERS[MAX_WAC_LEVEL])
 SHIFT_MAP = os.path.join(HERE, 'kaguya-shift.json')
 STRIP_ROWS = 32768
 CPUS = len(os.sched_getaffinity(0))
@@ -75,10 +75,10 @@ CAP_ROWS = 3400
 WEBP_Q = 85
 
 
-def binary(name, source, link):
+def binary(name, source, link, deps=()):
     path = os.path.join(BUILD, name)
     src = os.path.join(HERE, source)
-    if not os.path.isfile(path) or os.path.getmtime(src) > os.path.getmtime(path):
+    if not os.path.isfile(path) or any(os.path.getmtime(dep) > os.path.getmtime(path) for dep in (src, *deps)):
         subprocess.check_call(['cc', '-O2', '-o', path, src, *link])
     return path
 
@@ -104,13 +104,8 @@ def strip_bin():
             'or leave it at /tmp/openjpeg. The distro 2.5.0 library mis-parses this mosaic.'
         )
     lib, headers = found
-    path = os.path.join(BUILD, 'kaguya_strip')
-    src = os.path.join(HERE, 'kaguya_strip.c')
-    if (not os.path.isfile(path) or os.path.getmtime(src) > os.path.getmtime(path)
-            or os.path.getmtime(lib) > os.path.getmtime(path)):
-        include = [f'-I{header}' for header in headers]
-        subprocess.check_call(['cc', '-O2', *include, '-o', path, src, lib, '-lm', '-lpthread'])
-    return path
+    include = [f'-I{header}' for header in headers]
+    return binary('kaguya_strip', 'kaguya_strip.c', [*include, lib, '-lm', '-lpthread'], deps=[lib])
 
 
 def grok_launch():
@@ -138,12 +133,16 @@ def write_shift_map(path):
         rows = json.load(handle)['offsets_m']
     if len(rows) != 60 or any(len(row) != 120 for row in rows):
         raise SystemExit(f'{SHIFT_MAP} is not 60 rows of 120 tiles')
-    tmp = path + '.part'
-    with open(tmp, 'w') as handle:
+    with replacing(path) as handle:
         for row in rows:
             handle.write(' '.join(f'{east:.1f} {north:.1f}' for east, north in row) + '\n')
-    os.replace(tmp, path)
     return sum(1 for row in rows for east, north in row if east or north)
+
+
+def tile_rect(index):
+    """Canvas column, row, width and height of a JPEG2000 tile."""
+    x0, y0 = index % NX * TILE_W, index // NX * TILE_H
+    return x0, y0, min(TILE_W, XSIZE - x0), min(TILE_H, YSIZE - y0)
 
 
 def patch_siz(header, x0, y0, width, height):
@@ -229,21 +228,17 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None, offsets=None
             save_header(header)
         parts = bytearray()
         current = -1
-        seen = set()
 
         def emit(index):
             if index < 0 or not parts:
                 return None
-            tx, ty = index % NX, index // NX
-            x0, y0 = tx * TILE_W, ty * TILE_H
-            width = min(TILE_W, XSIZE - x0)
-            height = min(TILE_H, YSIZE - y0)
+            x0, y0, width, height = tile_rect(index)
             path = os.path.join(work, f'tile-{index}.j2k')
             with open(path, 'wb') as handle:
                 handle.write(patch_siz(header, x0, y0, width, height))
                 handle.write(parts)
                 handle.write(b'\xff\xd9')
-            return index, tx, ty, width, height, path
+            return index, index % NX, index // NX, width, height, path
 
         resyncs = 0
         while True:
@@ -274,19 +269,16 @@ def iter_tiles(url, work, http_offset=0, header=None, on_tile=None, offsets=None
             if psot < 12:
                 raise RuntimeError(f'tile {isot} has psot {psot}')
             stream.pull(psot)
-            if isot not in seen:
-                seen.add(isot)
+            if isot != current:
                 if on_tile is not None:
                     on_tile(isot, marker_at)
-            if isot != current and current >= 0:
                 yielded = emit(current)
                 if yielded:
                     yield yielded
                 parts = bytearray()
-            if isot != current:
                 # Counted per source tile, so damage in the source ends the run.
                 resyncs = 0
-            current = isot
+                current = isot
             part = bytearray(stream.blob[:psot])
             del stream.blob[:psot]
             part[4:6] = b'\x00\x00'
@@ -360,20 +352,6 @@ def stream_strip(mm, j2k, width, src_y0, src_y1, dst_y, x0=0, y_origin=0):
     if rc != 0 or got != expect:
         detail = err[0].decode(errors='replace')[:300] if err else ''
         raise RuntimeError(f'grok strip {src_y0}:{src_y1} returned {got} bytes ({detail})')
-
-
-def decode_rows(j2k, width, y0, y1, x0=0, y_origin=0):
-    """Decode tile-local rows y0:y1. x0 and y_origin are the canvas offset in the SIZ marker."""
-    path = f'{j2k}.rows-{y0}'
-    mm = np.memmap(path, dtype=np.uint8, mode='w+', shape=(y1 - y0, width))
-    try:
-        stream_strip(mm, j2k, width, y0, y1, 0, x0, y_origin)
-        mm.flush()
-        return np.array(mm)
-    finally:
-        del mm
-        if os.path.isfile(path):
-            os.remove(path)
 
 
 def fill_rows(mm, j2k, width, y0, y1, x0, y_origin):
@@ -454,9 +432,7 @@ def footprints(col0, row0, width, height):
     cc, rr = np.meshgrid(cols, rows)
     lon = -180.0 + (cc + 0.5) * PX
     lat = 90.0 - (rr + 0.5) * PX
-    lat_r = np.radians(lat)
-    lon_r = np.radians(lon)
-    direction = np.stack((np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)), axis=-1)
+    direction = latlon_to_dir(lat, lon)
     dots = np.stack([direction @ face[0] for face in FACES], axis=-1)
     best = np.argmax(dots, axis=-1)
     n = 1 << FINE
@@ -479,81 +455,64 @@ def footprints(col0, row0, width, height):
 
 def candidates(col0, row0, width, height, done):
     found = []
-    n = 1 << FINE
     for face, x0, x1, y0, y1 in footprints(col0, row0, width, height):
         # done is indexed [face, x, y], so argwhere's columns are (x offset, y offset).
         hole = np.argwhere(done[face, x0:x1, y0:y1] == 0)
-        for dx, dy in hole.tolist():
-            x, y = x0 + dx, y0 + dy
-            if not (0 <= x < n and 0 <= y < n):
-                raise RuntimeError(f'candidate {face},{x},{y} is outside the level-{FINE} grid')
-            found.append((face, x, y))
+        found += [(face, x0 + dx, y0 + dy) for dx, dy in hole.tolist()]
     return found
 
 
-def needs_tile(col0, row0, width, height, done):
-    for face, x0, x1, y0, y1 in footprints(col0, row0, width, height):
-        if np.any(done[face, x0:x1, y0:y1] == 0):
-            return True
-    return False
+def read_webp(path):
+    return np.asarray(Image.open(path).convert('L'))
 
 
-_wac = {}
+# Only for atlases this process does not rewrite.
+cached_webp = functools.lru_cache(maxsize=8)(read_webp)
 
 
 def wac_atlas(face, bx, by):
-    key = (face, bx, by)
-    image = _wac.get(key)
-    if image is None:
-        if len(_wac) > 8:
-            _wac.pop(next(iter(_wac)))
-        path = os.path.join(WAC_DIR, f'{face}_{bx}_{by}.webp')
-        image = np.asarray(Image.open(path).convert('L'))
-        _wac[key] = image
-    return image
+    return cached_webp(os.path.join(WAC_DIR, f'{face}_{bx}_{by}.webp'))
 
 
 def wac_fill(img, face, x, y):
     """Replace exact-0 ortho pixels with the level-6 WAC atlas at the same cube location."""
     if int(img.min()) != 0:
         return img
-    gap = img == 0
-    size = 2.0 / (1 << FINE)
-    s0 = -1.0 + x * size
-    t0 = -1.0 + y * size
-    k = np.arange(P_IMG, dtype=np.float64) / (P_IMG - 1)
-    s = np.broadcast_to(s0 + size * k, (P_IMG, P_IMG))
-    t = np.broadcast_to((t0 + size * (1.0 - k))[:, None], (P_IMG, P_IMG))
-    cell = 2.0 / 64.0
-    ix = np.clip(np.floor((s + 1.0) / cell).astype(np.int32), 0, 63)
-    iy = np.clip(np.floor((t + 1.0) / cell).astype(np.int32), 0, 63)
+    # Columns depend on s alone and rows on t alone, so both are worked out along one axis.
+    s, t = tile_st(FINE, x, y, P_IMG)
+    s, t = s[0], t[:, 0]
+    n = 1 << MAX_WAC_LEVEL
+    cell = 2.0 / n
+    ix = np.clip(np.floor((s + 1.0) / cell).astype(np.int32), 0, n - 1)
+    iy = np.clip(np.floor((t + 1.0) / cell).astype(np.int32), 0, n - 1)
     col = np.clip((s - (-1.0 + ix * cell)) / cell * (P_IMG - 1), 0, P_IMG - 1)
     row = np.clip((1.0 - (t - (-1.0 + iy * cell)) / cell) * (P_IMG - 1), 0, P_IMG - 1)
+    c0, r0 = np.floor(col).astype(np.int32), np.floor(row).astype(np.int32)
+    fc, fr = (col - c0).astype(np.float32), (row - r0).astype(np.float32)
+    # Neighbours stay inside their own WAC cell.
+    base_c, base_r = (ix & 7) * P_IMG, (7 - (iy & 7)) * P_IMG
+    left, right = base_c + c0, base_c + np.minimum(c0 + 1, P_IMG - 1)
+    upper, lower = base_r + r0, base_r + np.minimum(r0 + 1, P_IMG - 1)
     out = img.copy()
-    bundles = np.unique(np.stack(((ix >> 3)[gap], (iy >> 3)[gap]), axis=1), axis=0)
-    for bx, by in bundles.tolist():
-        atlas = wac_atlas(face, bx, by)
-        sel = gap & ((ix >> 3) == bx) & ((iy >> 3) == by)
-        cx = ix[sel] & 7
-        cy = 7 - (iy[sel] & 7)
-        base_r = cy * P_IMG
-        base_c = cx * P_IMG
-        c = col[sel]
-        r = row[sel]
-        c0 = np.floor(c).astype(np.int32)
-        r0 = np.floor(r).astype(np.int32)
-        c1 = np.minimum(c0 + 1, P_IMG - 1)
-        r1 = np.minimum(r0 + 1, P_IMG - 1)
-        fc = (c - c0).astype(np.float32)
-        fr = (r - r0).astype(np.float32)
-        a = atlas[base_r + r0, base_c + c0].astype(np.float32)
-        b = atlas[base_r + r0, base_c + c1].astype(np.float32)
-        c_ = atlas[base_r + r1, base_c + c0].astype(np.float32)
-        d = atlas[base_r + r1, base_c + c1].astype(np.float32)
-        sample = a + (b - a) * fc
-        sample = sample + (c_ + (d - c_) * fc - sample) * fr
-        out[sel] = np.clip(np.rint(sample), 0, 255).astype(np.uint8)
+    gy, gx = np.nonzero(img == 0)
+    for by in np.unique(iy >> 3).tolist():
+        for bx in np.unique(ix >> 3).tolist():
+            here = (iy[gy] >> 3 == by) & (ix[gx] >> 3 == bx)
+            j, i = gy[here], gx[here]
+            if not len(j):
+                continue
+            atlas = wac_atlas(face, bx, by)
+            a = atlas[upper[j], left[i]].astype(np.float32)
+            b = atlas[upper[j], right[i]].astype(np.float32)
+            c = atlas[lower[j], left[i]].astype(np.float32)
+            d = atlas[lower[j], right[i]].astype(np.float32)
+            sample = a + (b - a) * fc[i]
+            sample = sample + (c + (d - c) * fc[i] - sample) * fr[j]
+            out[j, i] = np.clip(np.rint(sample), 0, 255).astype(np.uint8)
     return out
+
+
+FULL = (1 << 64) - 1  # every cell of an atlas drawn
 
 
 def cell_bit(x, y):
@@ -592,9 +551,8 @@ def undrawn_mask(atlas):
 
 def write_webp(path, raw, width, height):
     image = Image.frombytes('L', (width, height), raw)
-    tmp = path + '.part'
-    image.save(tmp, 'WEBP', quality=WEBP_Q, method=0)
-    os.replace(tmp, path)
+    with replacing(path, 'wb') as handle:
+        image.save(handle, 'WEBP', quality=WEBP_Q, method=0)
     return os.path.getsize(path)
 
 
@@ -646,9 +604,8 @@ class Packer:
         self.out = out
         self.scratch = scratch
         self.pool = pool
-        self.atlases = {}
+        self.atlases = {}  # (face, bx, by): mask of drawn cells
         self.bytes = {face: 0 for face in range(6)}
-        self.sealed = {face: 0 for face in range(6)}
         self.pending = []
         os.makedirs(scratch, exist_ok=True)
         for folder in FOLDERS.values():
@@ -658,23 +615,19 @@ class Packer:
         """Wait for every atlas being encoded, so a checkpoint never misses one."""
         for face, job in self.pending:
             self.bytes[face] += job.result()
-            self.sealed[face] += 1
         self.pending = []
 
     def open_state(self):
         return [
-            {
-                'level': FINE, 'face': face, 'bx': bx, 'by': by,
-                'n': int(slot['n']), 'mask': int(slot['mask']), 'src': int(slot['src']),
-            }
-            for (face, bx, by), slot in self.atlases.items()
+            {'level': FINE, 'face': face, 'bx': bx, 'by': by, 'mask': mask}
+            for (face, bx, by), mask in self.atlases.items()
         ]
 
     def painted(self):
         """Level-10 cells already drawn into open atlases, as (face, x, y)."""
-        for (face, bx, by), slot in self.atlases.items():
+        for (face, bx, by), mask in self.atlases.items():
             for bit in range(64):
-                if slot['mask'] >> bit & 1:
+                if mask >> bit & 1:
                     yield face, bx * 8 + (bit & 7), by * 8 + (bit >> 3)
 
     def restore(self, entries):
@@ -692,23 +645,18 @@ class Packer:
             mask = entry.get('mask')
             if mask is None:
                 mask = painted_mask(raw_atlas(path))
-            mask = int(mask)
-            self.atlases[key] = {'n': bin(mask).count('1'), 'mask': mask, 'src': int(entry['src'])}
+            self.atlases[key] = int(mask)
             kept += 1
         return kept
 
-    def mark(self, face, x, y, src):
+    def mark(self, face, x, y):
         """Record a drawn cell, and seal its atlas when that was the last one."""
         key = (face, x >> 3, y >> 3)
-        slot = self.atlases.setdefault(key, {'n': 0, 'mask': 0, 'src': src})
-        # Count each cell once. A cell drawn again (overlapping source tiles after a
-        # resume) used to count twice and seal the atlas with cells still black.
-        bit = 1 << cell_bit(x, y)
-        if not slot['mask'] & bit:
-            slot['mask'] |= bit
-            slot['n'] += 1
-        slot['src'] = min(slot['src'], src)
-        if slot['n'] == 64:
+        # A mask counts each cell once. A cell drawn again (overlapping source tiles after
+        # a resume) used to count twice and seal the atlas with cells still black.
+        mask = self.atlases.get(key, 0) | 1 << cell_bit(x, y)
+        self.atlases[key] = mask
+        if mask == FULL:
             job = self.pool.submit(
                 seal_atlas, scratch_atlas(self.scratch, *key), atlas_path(self.out, FINE, *key),
             )
@@ -716,19 +664,26 @@ class Packer:
             del self.atlases[key]
 
 
+def sealed_atlases(out, level):
+    """The finished atlases of a level, as (face, bx, by)."""
+    folder = os.path.join(out, FOLDERS[level])
+    if not os.path.isdir(folder):
+        return set()
+    return {tuple(int(v) for v in name[:-5].split('_')) for name in os.listdir(folder) if name.endswith('.webp')}
+
+
+def all_atlases(level, faces=range(6)):
+    """Every atlas a complete build has at a level, as (face, bx, by)."""
+    n = 1 << (level - 3)
+    return [(face, bx, by) for face in faces for by in range(n) for bx in range(n)]
+
+
 def load_done(out):
     done = np.zeros((6, 1 << FINE, 1 << FINE), np.uint8)
-    folder = os.path.join(out, FOLDERS[FINE])
-    bundles = 0
-    if os.path.isdir(folder):
-        for name in os.listdir(folder):
-            if not name.endswith('.webp'):
-                continue
-            face_s, bx_s, by_s = name[:-5].split('_')
-            face, bx, by = int(face_s), int(bx_s), int(by_s)
-            done[face, bx * 8:(bx + 1) * 8, by * 8:(by + 1) * 8] = 1
-            bundles += 1
-    return done, bundles
+    sealed = sealed_atlases(out, FINE)
+    for face, bx, by in sealed:
+        done[face, bx * 8:(bx + 1) * 8, by * 8:(by + 1) * 8] = 1
+    return done, len(sealed)
 
 
 def tile_from_atlas(atlas, x, y):
@@ -738,10 +693,6 @@ def tile_from_atlas(atlas, x, y):
 
 def atlas_path(out, level, face, bx, by):
     return os.path.join(out, FOLDERS[level], f'{face}_{bx}_{by}.webp')
-
-
-def read_webp(path):
-    return np.asarray(Image.open(path).convert('L'))
 
 
 def drop_ancestors(out, face, bx, by):
@@ -769,7 +720,6 @@ def seal_leftovers(out, scratch, faces=range(6)):
     sealed early, before the resume fix), and cells nothing drew come from WAC.
     Each atlas is written before its scratch file goes, so a kill only repeats work.
     """
-    full = (1 << 64) - 1
     left = []
     if os.path.isdir(scratch):
         for name in sorted(os.listdir(scratch)):
@@ -788,7 +738,7 @@ def seal_leftovers(out, scratch, faces=range(6)):
         webp = atlas_path(out, FINE, face, bx, by)
         if os.path.isfile(webp):
             old = read_webp(webp)
-            keep = full & ~mask & ~undrawn_mask(old)
+            keep = FULL & ~mask & ~undrawn_mask(old)
             ours, theirs = atlas_cells(img), atlas_cells(old)
             for bit in range(64):
                 if keep >> bit & 1:
@@ -800,12 +750,8 @@ def seal_leftovers(out, scratch, faces=range(6)):
         os.remove(path)
         if i % 64 == 63:
             print(f'  sealed {i + 1}/{len(left)}', flush=True)
-    folder = os.path.join(out, FOLDERS[FINE])
-    missing = [
-        (face, bx, by)
-        for face in faces for by in range(N_BUNDLE) for bx in range(N_BUNDLE)
-        if not os.path.isfile(os.path.join(folder, f'{face}_{bx}_{by}.webp'))
-    ]
+    sealed = sealed_atlases(out, FINE)
+    missing = [key for key in all_atlases(FINE, faces) if key not in sealed]
     for i, (face, bx, by) in enumerate(missing):
         img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
         wac_cells(img, face, bx, by, 0)
@@ -837,10 +783,8 @@ def repair_undrawn(out, workers):
         return
 
     def save():
-        tmp = state_path + '.part'
-        with open(tmp, 'w') as handle:
+        with replacing(state_path) as handle:
             json.dump(state, handle)
-        os.replace(tmp, state_path)
 
     folder = os.path.join(out, FOLDERS[FINE])
     names = sorted(name for name in os.listdir(folder) if name.endswith('.webp'))
@@ -854,12 +798,11 @@ def repair_undrawn(out, workers):
             state['next'] += len(part)
             save()
             print(f'  scanned {state["next"]}/{len(names)}, {len(state["undrawn"])} with undrawn cells', flush=True)
-    full = (1 << 64) - 1
     for name in sorted(state['undrawn']):
         face, bx, by = (int(v) for v in name[:-5].split('_'))
         path = os.path.join(folder, name)
         img = read_webp(path).copy()
-        wac_cells(img, face, bx, by, full & ~undrawn_mask(img))
+        wac_cells(img, face, bx, by, FULL & ~undrawn_mask(img))
         drop_ancestors(out, face, bx, by)
         write_webp(path, img.tobytes(), 8 * P_IMG, 8 * P_IMG)
         del state['undrawn'][name]
@@ -871,23 +814,8 @@ def repair_undrawn(out, workers):
     print(f'repaired {state["fixed"]} level-10 atlases with undrawn cells', flush=True)
 
 
-_atlas_cache = {}
-
-
 def _coarse_one(job):
     out, level, face, bx, by = job
-    child = level + 1
-
-    def atlas(cbx, cby):
-        key = (child, face, cbx, cby)
-        image = _atlas_cache.get(key)
-        if image is None:
-            image = read_webp(atlas_path(out, child, face, cbx, cby))
-            _atlas_cache[key] = image
-            if len(_atlas_cache) > 8:
-                _atlas_cache.pop(next(iter(_atlas_cache)))
-        return image
-
     img = np.zeros((8 * P_IMG, 8 * P_IMG), np.uint8)
     for py in range(8):
         for px in range(8):
@@ -896,49 +824,39 @@ def _coarse_one(job):
             for j in (0, 1):
                 for i in (0, 1):
                     cx, cy = (x << 1) + i, (y << 1) + j
-                    children[(i, j)] = tile_from_atlas(atlas(cx >> 3, cy >> 3), cx, cy).astype(np.float32)
+                    child = cached_webp(atlas_path(out, level + 1, face, cx >> 3, cy >> 3))
+                    children[(i, j)] = tile_from_atlas(child, cx, cy).astype(np.float32)
             coarse = np.clip(np.rint(smooth_decimate(assemble(children, P_IMG))), 0, 255).astype(np.uint8)
-            cell_x, cell_y = px, 7 - py
-            img[cell_y * P_IMG:(cell_y + 1) * P_IMG, cell_x * P_IMG:(cell_x + 1) * P_IMG] = coarse
+            tile_from_atlas(img, px, py)[:] = coarse
     write_webp(atlas_path(out, level, face, bx, by), img.tobytes(), 8 * P_IMG, 8 * P_IMG)
 
 
-def rebuild_coarser(out, workers=1):
+def rebuild_coarser(out, workers):
     """Fill any missing coarser imagery atlas from the level above it.
 
     Prints a line every 64 atlases: the supervisor kills a run whose log goes quiet.
     """
-    for level in (FINE - 1, FINE - 2, COARSE):
-        child = level + 1
+    for level in range(FINE - 1, COARSE - 1, -1):
         os.makedirs(os.path.join(out, FOLDERS[level]), exist_ok=True)
-        child_dir = os.path.join(out, FOLDERS[child])
-        have = set()
-        if os.path.isdir(child_dir):
-            for name in os.listdir(child_dir):
-                if name.endswith('.webp'):
-                    face_s, bx_s, by_s = name[:-5].split('_')
-                    have.add((int(face_s), int(bx_s), int(by_s)))
-        n = 1 << (level - 3)
+        have, children = sealed_atlases(out, level), sealed_atlases(out, level + 1)
         jobs = [
             (out, level, face, bx, by)
-            for face in range(6) for by in range(n) for bx in range(n)
-            if not os.path.isfile(atlas_path(out, level, face, bx, by))
-            and all((face, bx * 2 + i, by * 2 + j) in have for j in (0, 1) for i in (0, 1))
+            for face, bx, by in all_atlases(level)
+            if (face, bx, by) not in have
+            and all((face, bx * 2 + i, by * 2 + j) in children for j in (0, 1) for i in (0, 1))
         ]
-        written = 0
-        if workers > 1 and len(jobs) > 1:
-            with Pool(workers) as pool:
-                for _ in pool.imap_unordered(_coarse_one, jobs, chunksize=4):
-                    written += 1
-                    if written % 64 == 0:
-                        print(f'  rebuilt {written}/{len(jobs)} level-{level}', flush=True)
-        else:
-            for job in jobs:
-                _coarse_one(job)
-                written += 1
+        with Pool(workers) as pool:
+            for written, _ in enumerate(pool.imap_unordered(_coarse_one, jobs, chunksize=4), 1):
                 if written % 64 == 0:
                     print(f'  rebuilt {written}/{len(jobs)} level-{level}', flush=True)
-        print(f'rebuilt {written} level-{level} atlases', flush=True)
+        print(f'rebuilt {len(jobs)} level-{level} atlases', flush=True)
+
+
+def report_counts(out):
+    """Print how many atlases each level has, and return whether every level is complete."""
+    counts = [(level, len(sealed_atlases(out, level)), len(all_atlases(level))) for level in FOLDERS]
+    print(', '.join(f'level {level} {have}/{want}' for level, have, want in counts), flush=True)
+    return all(have == want for _level, have, want in counts)
 
 
 def finish(out, work):
@@ -947,12 +865,8 @@ def finish(out, work):
     save_manifest(NX * NY - 1, [])
     repair_undrawn(out, WORKERS)
     rebuild_coarser(out, WORKERS)
-    counts = []
-    for level in range(COARSE, FINE + 1):
-        folder = os.path.join(out, FOLDERS[level])
-        have = sum(1 for name in os.listdir(folder) if name.endswith('.webp'))
-        counts.append(f'level {level} {have}/{6 * (1 << (level - 3)) ** 2}')
-    print('finished: ' + ', '.join(counts), flush=True)
+    print('finished: ', end='')
+    report_counts(out)
 
 
 class Window:
@@ -1005,17 +919,11 @@ class Window:
             self.caps_mm[:, col0:col0 + width] = mm[height - CAP_ROWS:height]
         del mm
         self.tiles.append({
-            'kind': 'tile', 'path': raw_path, 'width': width, 'height': height, 'col0': col0, 'row0': row0, 'tx': tx,
+            'kind': 'tile', 'path': raw_path, 'width': width, 'height': height, 'col0': col0, 'row0': row0,
         })
-        same = [plane for plane in self.tiles if plane['row0'] == row0]
-        drop = set(id(plane) for plane in same[:-4])
-        kept = []
-        for plane in self.tiles:
-            if id(plane) in drop:
-                os.remove(plane['path'])
-            else:
-                kept.append(plane)
-        self.tiles = kept
+        # finish_row empties the list, so these are all from one row.
+        while len(self.tiles) > 4:
+            os.remove(self.tiles.pop(0)['path'])
 
     def finish_row(self, ty):
         if self.next_mm is not None:
@@ -1027,10 +935,7 @@ class Window:
         if ty + 1 < NY:
             with open(os.path.join(self.work, 'top.ty'), 'w') as handle:
                 handle.write(str(ty + 1))
-            self.extra.append({
-                'kind': 'top', 'path': self.top_path, 'width': XSIZE, 'height': VERT,
-                'col0': 0, 'row0': (ty + 1) * TILE_H - VERT,
-            })
+            self.preload_top(ty + 1)
         for plane in self.tiles:
             os.remove(plane['path'])
         self.tiles = []
@@ -1058,7 +963,7 @@ class Window:
         }
 
 
-def ingest(pool, planes, tiles, done, packer, shifts, src):
+def ingest(pool, planes, tiles, done, packer, shifts):
     """Draw every listed cube tile the planes cover, across the worker pool."""
     atlases = {}
     for face, x, y in tiles:
@@ -1074,7 +979,7 @@ def ingest(pool, planes, tiles, done, packer, shifts, src):
     hits = 0
     for job in jobs:
         for face, x, y in job.result():
-            packer.mark(face, x, y, src)
+            packer.mark(face, x, y)
             done[face, x, y] = 1
             hits += 1
     return hits
@@ -1092,7 +997,7 @@ def polar_pass(pool, window, done, packer, shifts, north_pole):
     if plane is None:
         print(f'polar face {face} skipped, cap was not built', flush=True)
         return
-    hits = ingest(pool, [plane], tiles, done, packer, shifts, 0 if north_pole else (NY - 1) * NX)
+    hits = ingest(pool, [plane], tiles, done, packer, shifts)
     print(f'polar face {face} filled {hits} of {len(tiles)} cap tiles', flush=True)
 
 
@@ -1114,22 +1019,14 @@ def load_index():
 
 
 def save_index(index):
-    path = tile_index_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.part'
-    with open(tmp, 'w') as handle:
+    with replacing(tile_index_path()) as handle:
         json.dump({str(key): int(value) for key, value in sorted(index.items())}, handle)
         handle.write('\n')
-    os.replace(tmp, path)
 
 
 def save_header(header):
-    path = header_file()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.part'
-    with open(tmp, 'wb') as handle:
+    with replacing(header_file(), 'wb') as handle:
         handle.write(header)
-    os.replace(tmp, path)
 
 
 def load_header():
@@ -1153,11 +1050,7 @@ def reset_work(work, keep_atlases):
             continue
         path = os.path.join(work, name)
         if os.path.isdir(path):
-            for child in os.listdir(path):
-                child_path = os.path.join(path, child)
-                if os.path.isfile(child_path):
-                    os.remove(child_path)
-            os.rmdir(path)
+            shutil.rmtree(path)
         else:
             os.remove(path)
 
@@ -1178,13 +1071,9 @@ def load_manifest():
 
 
 def save_manifest(last, entries):
-    path = manifest_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.part'
-    with open(tmp, 'w') as handle:
+    with replacing(manifest_path()) as handle:
         json.dump({'last': int(last), 'open': entries}, handle)
         handle.write('\n')
-    os.replace(tmp, path)
 
 
 def repack_tile(header, body, x0, y0, width, height):
@@ -1217,15 +1106,11 @@ def fetch_j2k(url, index, index_map, header, dest):
     end = index_map[index + 1]
     body = dest + '.body'
     subprocess.check_call(CURL + ['-r', f'{start}-{end - 1}', '-o', body, url])
-    tx, ty = index % NX, index // NX
-    x0, y0 = tx * TILE_W, ty * TILE_H
-    width = min(TILE_W, XSIZE - x0)
-    height = min(TILE_H, YSIZE - y0)
     with open(body, 'rb') as src:
         payload = src.read()
     os.remove(body)
     with open(dest, 'wb') as handle:
-        handle.write(repack_tile(header, payload, x0, y0, width, height))
+        handle.write(repack_tile(header, payload, *tile_rect(index)))
 
 
 def fill_overlap(work, filename, row, tx0, tx1, index, header):
@@ -1237,10 +1122,10 @@ def fill_overlap(work, filename, row, tx0, tx1, index, header):
             tile = row * NX + tx
             dest = os.path.join(work, f'overlap-{tile}.j2k')
             fetch_j2k(URL, tile, index, header, dest)
-            width = min(TILE_W, XSIZE - tx * TILE_W)
-            height = min(TILE_H, YSIZE - row * TILE_H)
-            strip = decode_rows(dest, width, height - VERT, height, tx * TILE_W, row * TILE_H)
-            mm[:, tx * TILE_W:tx * TILE_W + width] = strip
+            x0, y0, width, height = tile_rect(tile)
+            strip = np.empty((VERT, width), np.uint8)
+            stream_strip(strip, dest, width, height - VERT, height, 0, x0, y0)
+            mm[:, x0:x0 + width] = strip
             os.remove(dest)
             print(f'  overlap row {row} tile {tile}', flush=True)
     except Exception:
@@ -1369,14 +1254,12 @@ def stream_tiles(pool, out, work, shifts):
             raw_path = path + '.raw'
             began = time.time()
             try:
-                if index_i >= start:
-                    decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
+                decode_raw(path, width, height, raw_path, tx_i * TILE_W, ty_i * TILE_H)
                 os.remove(path)
             except Exception as exc:
                 decoded.put(exc)
                 return
-            if index_i >= start:
-                decoded.put((index_i, tx_i, ty_i, width, height, raw_path, time.time() - began))
+            decoded.put((index_i, tx_i, ty_i, width, height, raw_path, time.time() - began))
 
     threading.Thread(target=produce, daemon=True).start()
     threading.Thread(target=decode, daemon=True).start()
@@ -1399,7 +1282,7 @@ def stream_tiles(pool, out, work, shifts):
                 )
             else:
                 tiles = candidates(tx_i * TILE_W, ty_i * TILE_H, width, height, done)
-                hits = ingest(pool, window.planes(), tiles, done, packer, shifts, index_i)
+                hits = ingest(pool, window.planes(), tiles, done, packer, shifts)
                 packer.flush()
                 # Atlas pages are written back lazily. Sync them once per tile, before the
                 # manifest says this tile is done, instead of once per image.
@@ -1429,7 +1312,7 @@ def stream_tiles(pool, out, work, shifts):
 
 
 def self_test():
-    from cube import dir_to_latlon, st_to_dir, tile_st
+    from cube import dir_to_latlon, st_to_dir
     face, x, y = 0, 512, 480
     s_grid, t_grid = tile_st(10, x, y, P_IMG)
     lat, lon = dir_to_latlon(st_to_dir(face, s_grid, t_grid))
@@ -1470,9 +1353,6 @@ def self_test():
     if int(filled.max()) == 0:
         raise SystemExit('WAC fill produced an empty tile')
     os.remove(path)
-    full = np.ones((6, 1 << FINE, 1 << FINE), np.uint8)
-    if needs_tile(0, 0, 2000, 2000, full):
-        raise SystemExit('needs_tile saw work on a full mask')
     root = os.path.join(BUILD, 'kaguya-packer-test')
     scratch = os.path.join(root, 'scratch')
     shutil.rmtree(root, ignore_errors=True)
@@ -1481,12 +1361,11 @@ def self_test():
         for ty in range(8):
             for tx in range(8):
                 draw_cell(scratch, 1, tx, ty, np.full((P_IMG, P_IMG), 30 + tx + 8 * ty, np.uint8))
-                packer.mark(1, tx, ty, 0)
+                packer.mark(1, tx, ty)
         packer.flush()
-    atlas = np.asarray(Image.open(os.path.join(root, 'g', '1_0_0.webp')).convert('L'))
+    atlas = read_webp(atlas_path(root, FINE, 1, 0, 0))
     cell_x, cell_y = 3, 5
-    cx, cy = cell_x, 7 - cell_y
-    got = int(atlas[cy * P_IMG + P_IMG // 2, cx * P_IMG + P_IMG // 2])
+    got = int(tile_from_atlas(atlas, cell_x, cell_y)[P_IMG // 2, P_IMG // 2])
     want = 30 + cell_x + 8 * cell_y
     if abs(got - want) > 2:
         raise SystemExit(f'atlas cell mismatch {got}, wanted {want}')
@@ -1501,7 +1380,7 @@ def self_test():
 
 def shift_test():
     """The sampler must undo a different offset in each JAXA tile, with a hard step at the edge."""
-    from cube import dir_to_latlon, st_to_dir, tile_st
+    from cube import dir_to_latlon, st_to_dir
     cell = 3.0 / PX
     tiles = [(0, 530, 530), (0, 546, 530), (0, 546, 512), (0, 530, 511)]  # inside, on lon 3, on a corner, on lat 0
     offsets = np.zeros((60, 120, 2))
@@ -1565,7 +1444,7 @@ def resume_test(pool):
     packer = Packer(root, scratch, pool)
     for x, y in cells[:40]:
         draw_cell(scratch, 2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8))
-        packer.mark(2, x, y, 5)
+        packer.mark(2, x, y)
     state = packer.open_state()
     # A manifest from before the mask existed: the restore reads the cells from the pixels.
     for entry in state:
@@ -1580,7 +1459,7 @@ def resume_test(pool):
     # The next source tile overlaps the last 8 cells drawn, then brings 16 more.
     for x, y in cells[32:56]:
         draw_cell(scratch, 2, x, y, np.full((P_IMG, P_IMG), 100, np.uint8))
-        packer.mark(2, x, y, 6)
+        packer.mark(2, x, y)
     packer.flush()
     if os.path.isfile(os.path.join(root, 'g', '2_0_0.webp')):
         raise SystemExit('an atlas sealed before all 64 cells were drawn')
@@ -1622,6 +1501,8 @@ def main():
     if args == ['--self-test']:
         self_test()
         return
+    if args == ['--check']:
+        raise SystemExit(0 if report_counts(os.path.join(BUILD, 'out', 't')) else 1)
     run_stream()
 
 

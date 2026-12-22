@@ -7,6 +7,7 @@ G_DEM = 129          # dem tile size (edge-centred samples)
 MAX_IMG_LEVEL = 10
 MAX_WAC_LEVEL = 6
 MAX_DEM_LEVEL = 8
+FOLDERS = {5: 'b', 6: 'c', 7: 'd', 8: 'e', 9: 'f', 10: 'g'}  # 8x8 atlases of each level
 
 # face: (n, r, u)
 FACES = [
@@ -45,3 +46,8 @@ def dir_to_latlon(d):
     lat = np.degrees(np.arcsin(np.clip(d[..., 2], -1, 1)))
     lon = np.degrees(np.arctan2(d[..., 1], d[..., 0]))
     return lat, lon
+
+
+def latlon_to_dir(lat, lon):
+    lat, lon = np.radians(lat), np.radians(lon)
+    return np.stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), axis=-1)

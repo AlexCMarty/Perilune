@@ -22,7 +22,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cube import R_MOON, G_DEM, st_to_dir, dir_to_latlon
 from pack2 import png_gray
-from sample import BUILD, bilinear
+from sample import BUILD, bilinear, replacing
 from tiler import assemble, smooth_decimate
 
 PPD = 512
@@ -52,18 +52,9 @@ def residual_planes(h):
 
 def decode_planes(planes):
     word = (planes[:G].astype(np.int32) << 8) | planes[G:].astype(np.int32)
-    quant = np.zeros((G, G), np.int32)
-    for j in range(G):
-        for i in range(G):
-            residual = -((int(word[j, i]) + 1) >> 1) if (word[j, i] & 1) else int(word[j, i]) >> 1
-            if j == 0:
-                predicted = 0 if i == 0 else int(quant[j, i - 1])
-            elif i == 0:
-                predicted = int(quant[j - 1, i])
-            else:
-                predicted = int(quant[j, i - 1]) + int(quant[j - 1, i]) - int(quant[j - 1, i - 1])
-            quant[j, i] = predicted + residual
-    return quant
+    residual = np.where(word & 1, -((word + 1) >> 1), word >> 1)
+    # Summing both ways undoes the left + above - diagonal prediction.
+    return residual.cumsum(0).cumsum(1).astype(np.int32)
 
 
 class Lola:
@@ -211,11 +202,8 @@ def place(atlas, planes, cx, cy):
 
 
 def write_atlas(path, atlas):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.part'
-    with open(tmp, 'wb') as handle:
+    with replacing(path, 'wb') as handle:
         handle.write(png_gray(atlas))
-    os.replace(tmp, path)
 
 
 def block_paths(out, face, bx, by):
