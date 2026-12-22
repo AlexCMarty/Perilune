@@ -900,8 +900,9 @@ class Window:
             del wrap
             self.extra = [plane for plane in self.extra if plane['kind'] != 'wrap']
             self.extra.append({
+                # The sampler folds columns into 0..XSIZE, so the strip sits at column 0.
                 'kind': 'wrap', 'path': self.wrap_path, 'width': HANG, 'height': height,
-                'col0': XSIZE, 'row0': row0,
+                'col0': 0, 'row0': row0,
             })
         if self.next_mm is None:
             # r+ keeps a prefix written before this row resumed. w+ would wipe it.
@@ -1373,6 +1374,7 @@ def self_test():
         raise SystemExit('atlas scratch was not removed')
     shutil.rmtree(root)
     shift_test()
+    seam_test()
     with worker_pool(2) as pool:
         resume_test(pool)
     print('kaguya self-test ok')
@@ -1433,6 +1435,48 @@ def shift_test():
         raise SystemExit('the shift test never crossed a JAXA tile edge')
     os.remove(path)
     os.remove(text)
+
+
+def seam_test():
+    """Cube tiles that straddle 180 degrees need the first and the last source tile of a row."""
+    from cube import dir_to_latlon, st_to_dir
+    work = os.path.join(BUILD, 'kaguya-seam-test')
+    shutil.rmtree(work, ignore_errors=True)
+    window = Window(work)
+    height, row0 = VERT + 200, TILE_H
+    # A pattern of the angle from the seam, so it carries on across it.
+    rows = np.arange(height)[:, None] + row0
+
+    def pattern(col, row):
+        return 127 + 60 * np.sin(np.where(col > XSIZE / 2, col - XSIZE, col) / 40.0) + 60 * np.sin(row / 47.0)
+
+    # Enough tiles that the first one has left the window when the last arrives, as in a build.
+    for tx in (0, *range(NX - 4, NX)):
+        x0, _y0, width, _height = tile_rect(NX + tx)
+        path = os.path.join(work, f'{tx}.raw')
+        np.rint(pattern(np.arange(width) + x0, rows)).astype(np.uint8).tofile(path)
+        window.add(tx, 1, width, height, path)
+    # An offset that points across the seam from either side leaves no cube tile on one source tile.
+    text = os.path.join(work, 'shift.txt')
+    east = np.zeros((60, 120, 2))
+    east[:, 0, 0], east[:, -1, 0] = -200, 200
+    np.savetxt(text, east.reshape(60, 240), fmt='%.1f')
+    y = 512 + int((90.0 - (row0 + height / 2) * PX) / 45 * 512)
+    tiles = [(2, 511, y), (2, 512, y)]
+    got = dict(sample_batch(window.planes(), tiles, text))
+    for tile in tiles:
+        if tile not in got:
+            raise SystemExit(f'cube tile {tile} at the 180 degree seam was not sampled')
+        lat, lon = dir_to_latlon(st_to_dir(tile[0], *tile_st(FINE, *tile[1:], P_IMG)))
+        side = 1 if tile[1] == 511 else -1
+        lon = np.where(np.abs(lon) == 180, side * 180, lon)
+        metre = 1.0 / (2 * np.pi * 1737400.0 / 360.0 * PX)
+        col = (lon + 180.0) / PX - 0.5 + side * 200 * metre / np.cos(np.radians(lat))
+        want = pattern(col % XSIZE, (90.0 - lat) / PX - 0.5)
+        bad = float((np.abs(got[tile] - want) > 2.0).mean())
+        if bad > 0.01:
+            raise SystemExit(f'cube tile {tile} at the 180 degree seam has {bad:.2%} wrong pixels')
+    shutil.rmtree(work)
 
 
 def resume_test(pool):
