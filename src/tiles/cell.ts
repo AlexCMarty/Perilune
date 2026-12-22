@@ -1,7 +1,8 @@
 /**
  * Address of a quadtree cell inside a packed imagery/elevation bundle.
  * The layout matches `layout()` in `pipeline/pack2.py`.
- * Levels 7 and 8 (`d/`, `e/`) use the same 8×8 packing as levels 5 and 6.
+ * Levels 5–10 use the same 8×8 packing. `d/` and `e/` are shared by elevation
+ * PNGs and Kaguya imagery WebPs; `f/` and `g/` are imagery only.
  * Returns [bundle name, column, row] with row 0 at the bottom of the atlas.
  */
 export function cellOf(level: number, face: number, x: number, y: number): [string, number, number] {
@@ -16,7 +17,7 @@ export function cellOf(level: number, face: number, x: number, y: number): [stri
     if (level === 4) return [name, x - (X << 3), 7 - (y - (Y << 3))];
     return [name, 8 + x - (X << 2), 3 - (y - (Y << 2))];
   }
-  const folder = level === 5 ? 'b' : level === 6 ? 'c' : level === 7 ? 'd' : level === 8 ? 'e' : '';
+  const folder = ({ 5: 'b', 6: 'c', 7: 'd', 8: 'e', 9: 'f', 10: 'g' } as Record<number, string>)[level] ?? '';
   if (!folder) throw new RangeError(`level ${level} is not packed`);
   return [`${folder}/${face}_${x >> 3}_${y >> 3}`, x & 7, 7 - (y & 7)];
 }

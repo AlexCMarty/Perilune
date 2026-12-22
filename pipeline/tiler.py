@@ -55,7 +55,7 @@ def save(face, L, x, y, img, dem):
     open(f'{d}/{x}_{y}.dem', 'wb').write(enc_dem(dem))
 
 def build(face, L, x, y):
-    if L == MAX_IMG_LEVEL:
+    if L == MAX_WAC_LEVEL:
         S, T = tile_st(L, x, y, P_IMG); d = st_to_dir(face, S, T)
         lat, lon = dir_to_latlon(d)
         img = sample_wac(lat, lon, ground(d))

@@ -6,7 +6,7 @@ An interactive 3D Moon you can fly down to the surface of, in the browser.
 
 - Real NASA imagery and elevation for the whole globe, streamed as a cube-sphere tile quadtree
 - Fly with WASD (or a touch joystick); movement is relative to where you face, and speed scales with altitude
-- Real imagery down to about 90 km, and real elevation down to about 20 km. Closer than that, procedurally generated craters, boulders and regolith continue the terrain to centimetre scale
+- Real imagery down to about 7 m per pixel, and real elevation down to about 60 m. Closer than that, procedurally generated craters, boulders and regolith continue the terrain to centimetre scale
 - ~9,000 IAU-named features with labels and type-ahead search
 - Star field from the HYG catalogue
 
@@ -38,7 +38,7 @@ npm run dev
 # then open http://localhost:8000
 ```
 
-`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/`, copies `data/` with it, and refreshes the browser bundle in `js/`. Imagery and elevation for levels 0–6 stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`. Elevation levels 7–8 are fetched from `https://tiles.alexmarty.dev` and are not in the git tree. `npm run preview` serves the built page with those paths locally.
+`npm test` runs the Vitest suite. `npm run typecheck` is `tsc --noEmit`. `npm run build` writes the page to `dist/`, copies `data/` with it, and refreshes the browser bundle in `js/`. Imagery and elevation for levels 0–6 stay in `t/` (hundreds of megabytes) and are fetched from `/t/` and `/_blob/`. Elevation levels 7–8, and imagery levels 7–10, are fetched from `https://tiles.alexmarty.dev` and are not in the git tree. A missing atlas keeps the coarser data. `npm run preview` serves the built page with those paths locally.
 
 GitHub Pages publishes the repository root and does not run Vite. The live site loads the committed `js/` bundle, so commit the result of `npm run build` whenever viewer source changes.
 
@@ -83,14 +83,42 @@ Elevation levels 7 and 8 are a separate pass. SLDEM2015 (LOLA + Kaguya Terrain C
 cd pipeline
 python3 fetch_sldem.py          # JP2 tiles + ldem_128.img into $PERILUNE_BUILD/src
 python3 sldem.py                # writes $PERILUNE_BUILD/out/t/d and e
-python3 upload_r2.py            # needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+python3 upload_r2.py            # needs CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY
 ```
 
 `fetch_sldem.py` needs curl. `sldem.py` needs GDAL with the OpenJPEG driver. A missing level 7 or 8 atlas does not fail the tile: the viewer keeps the coarser elevation and lets procedural craters fill the gap.
 
+Imagery levels 7–10 are the Kaguya Terrain Camera ortho mosaic (simulated overhead sun, 4096 px/degree, about 7.4 m). The mosaic is made of 3° JAXA tiles that are not on the LOLA control network: most sit 200–500 m from their true place, a few over 2 km. `pipeline/kaguya-shift.json` holds one measured east/north offset per tile, and the sampler undoes it. Pixels that are 0 in the ortho are filled from the level-6 WAC atlases. The script streams the 195 GB JPEG2000, or reads a local copy named by `KAGUYA_SOURCE`, and writes 8×8 WebP atlases beside the elevation PNGs (`t/d`, `t/e`) plus imagery-only `t/f` and `t/g`. Re-running skips atlases already written. `upload_r2.py --over-free` sends them; the imagery is larger than the R2 free storage tier. It is sent with a one-year `Cache-Control`, so browsers may keep an old atlas for a year after one is replaced under the same name.
+
+```sh
+# OpenJPEG 2.5.4, not the distro 2.5.0: precincts are aligned to the full mosaic,
+# and 2.5.0 drops the packet stream. Grok (grk_decompress) is used when
+# $PERILUNE_BUILD/grok/grk_decompress is present; it matches 2.5.4 to 1 DN.
+cc -O2 -I$OPENJPEG_ROOT/src/lib/openjp2 -I$OPENJPEG_ROOT/build/src/lib/openjp2 \
+  -o $PERILUNE_BUILD/kaguya_strip pipeline/kaguya_strip.c \
+  $OPENJPEG_ROOT/build/bin/libopenjp2.a -lm -lpthread
+cc -O2 -o $PERILUNE_BUILD/kaguya_sample pipeline/kaguya_sample.c -lm
+python3 kaguya.py --self-test
+python3 kaguya_supervise.py   # runs kaguya.py and restarts it after a crash
+```
+
+`kaguya_supervise.py` stops if three attempts in a row fail to get past the last finished JPEG2000 tile. Sealed level-10 atlases and the open-atlas files are the checkpoint. A byte index lets the next attempt reopen a few tiles before the last finished one instead of re-reading the whole 195 GB file. A stream that loses sync reopens the current tile. A decoder strip that runs out of memory, or runs longer than five minutes, is split and retried. The supervisor's quiet limit is 30 minutes of running time, so a clock step does not count as a stall. Overlap strips are repacked as single tiles on the mosaic grid.
+
+`kaguya.py` needs curl, NumPy, and Pillow, plus either Grok or an OpenJPEG 2.5.4 static library. Extracted tiles keep their column and row on the mosaic canvas; resetting that origin to zero makes every packet header parse wrong. Sampling runs on `KAGUYA_WORKERS` processes and decoding on `KAGUYA_GROK_THREADS` threads; both default from the CPU count.
+
+`kaguya_align.py` compares built level-7 imagery with the level-8 elevation tiles. It also needs SciPy.
+
+```sh
+python3 kaguya_align.py measure $PERILUNE_BUILD/out/t residual.npy   # every 3° tile
+python3 kaguya_align.py check residual.npy                           # exit 1 if misaligned
+python3 kaguya_align.py map residual.npy --add                       # refine kaguya-shift.json, then rebuild
+```
+
+To build unattended on a rented Ubuntu 26.04 x86-64 machine (16 cores, 64 GB of memory, 500 GB of disk), run `sudo pipeline/vm_build.sh install`. It installs what it needs, downloads the mosaic, builds, checks the alignment, and powers the machine off when it finishes or gives up. `pipeline/vm_build.sh status` shows progress. It never uploads.
+
 ## Credits
 
-- **Imagery:** NASA/GSFC/Arizona State University — LRO Camera (LROC) Wide Angle Camera global mosaic, 100 m
+- **Imagery:** NASA/GSFC/Arizona State University — LRO Camera (LROC) Wide Angle Camera global mosaic, 100 m. Levels 7–10 use the JAXA Kaguya Terrain Camera ortho mosaic (USGS Astrogeology, simulated overhead sun, 7.4 m); WAC fills the gaps in that mosaic.
 - **Elevation:** NASA/GSFC — LRO Lunar Orbiter Laser Altimeter (LOLA) gridded DEM, LDEM_128. Levels 7–8 inside ±60° use SLDEM2015 (LOLA coregistered with the Kaguya Terrain Camera), 59 m, from the LOLA PDS node. Poles stay on LDEM_128.
 - **Feature names:** IAU/USGS Gazetteer of Planetary Nomenclature
 - **Stars:** [HYG database](https://github.com/astronexus/HYG-Database) v4.1 (CC BY-SA 4.0)

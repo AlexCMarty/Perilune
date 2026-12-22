@@ -343,21 +343,18 @@ function drawScene(
   if (flags & 32) gl.enable(gl.RASTERIZER_DISCARD);
   for (const tile of session.drawList) {
     if (!tile.vao) continue;
-    const anchor = tile.L > IMAGE_LEVELS ? tile.ancestorAtImageLevel() : tile;
+    const anchor = tile.imageryAnchor();
     if (!anchor.tex) continue;
     gl.bindTexture(gl.TEXTURE_2D, anchor.tex);
     const parent = tile.L > 0 && tile.L <= IMAGE_LEVELS && tile.parent?.tex ? tile.parent : null;
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, parent?.tex ?? anchor.tex);
     gl.activeTexture(gl.TEXTURE0);
-    if (parent) {
-      const uv = parentImageryUv(tile.x, tile.y);
-      gl.uniform4f(uniform(program, 'uUVxP'), uv[0], uv[1], uv[2], uv[3]);
-    }
-    const uv = imageryUv(tile.L, tile.x, tile.y, anchor.x, anchor.y);
+    const uv = imageryUv(tile.L, tile.x, tile.y, anchor.L, anchor.x, anchor.y);
     gl.uniform4f(uniform(program, 'uUVx'), uv[0], uv[1], uv[2], uv[3]);
-    if (tile.L > IMAGE_LEVELS) gl.uniform4f(uniform(program, 'uUVxP'), uv[0], uv[1], uv[2], uv[3]);
-    else if (!parent) gl.uniform4f(uniform(program, 'uUVxP'), 1, 1, 0, 0);
+    // Without a parent texture, uTexP is the anchor's, so it takes the anchor's window too.
+    const uvP = parent ? parentImageryUv(tile.x, tile.y) : uv;
+    gl.uniform4f(uniform(program, 'uUVxP'), uvP[0], uvP[1], uvP[2], uvP[3]);
     gl.uniform1f(uniform(program, 'uTexM'), anchor.sizeM / (IMAGE_TILE_PX - 1));
     gl.uniform1f(uniform(program, 'uSpacing'), tile.sizeM / (MESH_SIDE - 1));
     gl.uniform3f(uniform(program, 'uOff'), tile.c[0] - eye[0], tile.c[1] - eye[1], tile.c[2] - eye[2]);

@@ -1,4 +1,4 @@
-import { IMAGE_LEVELS, type Vec3 } from '../geo/constants';
+import type { Vec3 } from '../geo/constants';
 import type { Camera } from '../geo/camera';
 import { sstep } from '../geo/vec';
 
@@ -89,10 +89,10 @@ export function morphRange(level: number, sizeM: number, splitK: number): [numbe
   return [start, 1 / (end - start)];
 }
 
-/** Imagery uv scale and offset for a tile that may be finer than the real texture. */
-export function imageryUv(level: number, x: number, y: number, anchorX: number, anchorY: number): [number, number, number, number] {
-  if (level > IMAGE_LEVELS) {
-    const k = level - IMAGE_LEVELS;
+/** Imagery uv scale and offset for a tile that may be finer than the texture it displays. */
+export function imageryUv(level: number, x: number, y: number, anchorLevel: number, anchorX: number, anchorY: number): [number, number, number, number] {
+  if (level > anchorLevel) {
+    const k = level - anchorLevel;
     const n = 1 << k;
     const dx = x - (anchorX << k);
     const dy = y - (anchorY << k);

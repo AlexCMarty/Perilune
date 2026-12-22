@@ -7,8 +7,14 @@ export const MOON_RADIUS_M = 1_737_400;
 export const MESH_SIDE = 65;
 export const IMAGE_TILE_PX = 384;
 export const DEM_SIDE = 129;
-/** Finest level whose imagery is packed in the local `t/` atlas. */
-export const IMAGE_LEVELS = 6;
+/**
+ * Finest level with its own imagery. Levels 0–6 are the local WAC atlas.
+ * Levels 7–10 are the Kaguya TC ortho (gaps filled with WAC) fetched from
+ * `ELEVATION_TILE_BASE`.
+ */
+export const IMAGE_LEVELS = 10;
+/** Finest imagery level stored in the git tree. */
+export const PACKED_IMAGE_LEVELS = 6;
 /**
  * Finest level with real elevation. Levels 7 and 8 are SLDEM2015 (LOLA poleward
  * of 60°) and are fetched from `ELEVATION_TILE_BASE`, not from the git tree.

@@ -1,7 +1,12 @@
 build/
 t/d/
 t/e/
+t/f/
+t/g/
 __pycache__/
 node_modules/
 dist/
 *.tsbuildinfo
+handoff/dem/
+handoff/*.npz
+handoff/*.png
