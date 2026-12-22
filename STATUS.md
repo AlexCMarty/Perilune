@@ -14,7 +14,15 @@ Written 2026-12-15 by Claude for the next Claude session. Read this whole file f
 - **VM.** `pipeline/vm_build.sh` sets up an Ubuntu 26.04 machine, builds, measures the result against the terrain and
   powers off. `$PERILUNE_BUILD/state` then says `aligned`, `misaligned` or `failed`. It never uploads.
 - The AWS account can only use EC2 in us-east-2 (Ohio). The source is downloaded there once.
-- Left to do: check the finished build, then steps 6-9 of the TODO list. The upload still needs the user's explicit OK.
+- **The build finished on 2026-12-22**, on its first attempt, 3.5 h after the download. 1536/6144/24576/98304 atlases, 64.21 GB.
+  Measured against the terrain: median error 12 m, 90% under 27 m, 95% under 44 m (6959 tiles). 156 tiles are over 100 m and
+  12 over 300 m; 47 of the 53 over 150 m are poleward of 60 degrees. No undrawn cells and no unreadable file in the ones decoded (all of levels 7-8,
+  1 in 8 of level 9, 1 in 20 of level 10; the build itself scanned all of level 10 for undrawn cells).
+- **Known look of the source:** some JAXA strips were shot at low sun and have black shadows beside evenly lit neighbours,
+  mostly near the poles. About 9% of the surface is in cells with over 5% black shadow, 87% of that poleward of 60 degrees;
+  the rest is mainly 50-60 S near 180 and 10-30 N, 130-140 W. The old build shows the same patches.
+- The VM is stopped with the output on its disk. `upload_r2.py` now uses R2's S3 interface and sends the one-year cache header.
+- Left to do: steps 6-9 of the TODO list. The upload still needs the user's explicit OK.
 - `handoff/offset.py` refines a single light direction iteratively; `kaguya_align.py` replaces it.
 
 ## One-paragraph summary
@@ -121,10 +129,10 @@ Done in chat; findings reproduced below.
 5. Re-run `handoff/offset.py` on the new output at all 8 sites (+ a few more): residuals should be near zero (target < ~1-2 level-10 px).
    Re-run `handoff/validate.py` (counts/sizes) and `handoff/scan.py` (hole scan, ~45 min on 8 cores).
 6. **Upload to R2**: show the cost numbers again (use $0.0185), wait for the user's explicit OK, then
-   `CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... python3 pipeline/upload_r2.py --over-free`.
-   Known gap: `upload_r2.py` does not send `Cache-Control`, and the live Phase 1 objects have **no** `cache-control` header
+   `python3 pipeline/upload_r2.py --over-free` with CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY set.
+   The live Phase 1 objects have **no** `cache-control` header
    (checked `HEAD https://tiles.alexmarty.dev/t/e/0_11_0.png`: content-type image/png, `access-control-allow-origin: *`, no max-age).
-   The user wants `cache-control: max-age=31536000` on level 7-10 `.webp`: fix via an R2/Cloudflare Cache Rule or script change, and verify.
+   The user wants `cache-control: max-age=31536000` on level 7-10 `.webp`: the script now sends it; verify after the upload.
    The Cloudflare MCP (`mcp__plugin_cloudflare_cloudflare__*`) is connected, but it is logged in to a different account than Claude.
 7. Verify sample level 7-10 `.webp` URLs return 200 with CORS and the cache header; compare bucket object count/size with local.
 8. `npm run dev` and check the viewer at Tycho (~10 km altitude) and a far-side site: take screenshots, check the console, confirm a missing
