@@ -7,6 +7,5 @@ __pycache__/
 node_modules/
 dist/
 *.tsbuildinfo
-handoff/dem/
 handoff/*.npz
 handoff/*.png
