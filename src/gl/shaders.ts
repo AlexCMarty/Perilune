@@ -184,8 +184,8 @@ void main(){
   const float P = 384.0;
   vec2 tuv = (0.5 + vTUV * (P - 1.0)) / P;
   float fpm = length(fwidth(vLoc)) + 1e-7;            // metres per pixel
-  float mag = log2(111.0 / fpm);                      // magnification beyond the real data
-  int blod = int(clamp(floor(log2(1800.0 / uTexM) + 0.5), 0.0, 8.0));
+  float mag = log2(min(uTexM, 111.0) / fpm);          // magnification beyond the real data (111 m is the level-6 texel)
+  int blod = int(clamp(floor(log2(1800.0 / uTexM) + 0.5), 0.0, 4.0));   // at most 16 texels, so a fine tile does not blur to its own average
   float a, ab;
   if (mag > 3.0) { a = bil(uTex, tuv, 0); ab = bil(uTex, tuv, blod); }   // full-precision filtering when hugely magnified
   else { a = texture(uTex, tuv).r; ab = textureLod(uTex, tuv, float(blod)).r; }
