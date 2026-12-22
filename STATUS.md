@@ -4,7 +4,7 @@ Written 2026-12-15 by Claude for the next Claude session. Read this whole file f
 
 ## Update 2026-12-21 (read this; it replaces the plan and VM sections below)
 
-- Route (b) was chosen: a corrected rebuild on an AWS VM. **Nothing is uploaded yet.**
+- Route (b) was chosen: a corrected rebuild on an AWS VM. It is built and uploaded (see below).
 - **Cause.** The error is in the source. The mosaic is made of 3x3 degree JAXA tiles, each placed with its own error.
   Offsets step at tile edges in longitude and are close to constant inside a tile. Typical size is 200-350 m, up to
   about 550 m. The strip 105-102 W is about 2.2 km off between 42 S and 15 N, and a few other tiles are 2-3.6 km off.
@@ -21,8 +21,12 @@ Written 2026-12-15 by Claude for the next Claude session. Read this whole file f
 - **Known look of the source:** some JAXA strips were shot at low sun and have black shadows beside evenly lit neighbours,
   mostly near the poles. About 9% of the surface is in cells with over 5% black shadow, 87% of that poleward of 60 degrees;
   the rest is mainly 50-60 S near 180 and 10-30 N, 130-140 W. The old build shows the same patches.
-- The VM is stopped with the output on its disk. `upload_r2.py` now uses R2's S3 interface and sends the one-year cache header.
-- Left to do: steps 6-9 of the TODO list. The upload still needs the user's explicit OK.
+- **Uploaded on 2026-12-22** with the user's OK: 130,560 files, 64.21 GB, in 14 minutes, through R2's S3 interface. Every object's
+  size and MD5 matches the local file, and the 7,680 elevation PNGs are still there. 240 random URLs return 200 with CORS and
+  `max-age=31536000`.
+- **Viewer checked** at Tycho (desktop and narrow), Tsiolkovskiy and 57 S 170 W. Two shader/draw bugs found and fixed: imagery
+  finer than 111 m was blended with a blurred copy, and missing imagery repeated an ancestor's whole picture.
+- The VM is stopped with the output on its disk. Deleting it and the disk needs the user's OK. So does merging PR #5.
 - `handoff/offset.py` refines a single light direction iteratively; `kaguya_align.py` replaces it.
 
 ## One-paragraph summary
