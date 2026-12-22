@@ -89,20 +89,13 @@ export function morphRange(level: number, sizeM: number, splitK: number): [numbe
   return [start, 1 / (end - start)];
 }
 
-/** Imagery uv scale and offset for a tile that may be finer than the texture it displays. */
+/** Imagery uv scale and offset for a tile showing its own texture or an ancestor's. */
 export function imageryUv(level: number, x: number, y: number, anchorLevel: number, anchorX: number, anchorY: number): [number, number, number, number] {
-  if (level > anchorLevel) {
-    const k = level - anchorLevel;
-    const n = 1 << k;
-    const dx = x - (anchorX << k);
-    const dy = y - (anchorY << k);
-    return [1 / n, 1 / n, dx / n, (n - 1 - dy) / n];
-  }
-  return [1, 1, 0, 0];
-}
-
-export function parentImageryUv(x: number, y: number): [number, number, number, number] {
-  return [0.5, 0.5, (x & 1) * 0.5, (1 - (y & 1)) * 0.5];
+  const k = level - anchorLevel;
+  const n = 1 << k;
+  const dx = x - (anchorX << k);
+  const dy = y - (anchorY << k);
+  return [1 / n, 1 / n, dx / n, (n - 1 - dy) / n];
 }
 
 export function noiseOrigin(center: Vec3): { coarse: Vec3; fine: Vec3 } {

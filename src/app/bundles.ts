@@ -1,4 +1,4 @@
-import { ELEVATION_TILE_BASE } from '../geo/constants';
+import { REMOTE_TILE_BASE } from '../geo/constants';
 
 const MAP_ID = '282e3f7a4ee92cbbf2d269ec6f5b6305';
 const FETCH_LIMIT = 6;
@@ -20,16 +20,16 @@ interface Entry {
 }
 
 interface Queued {
-  name: string;
-  kind: 'local' | 'elevation' | 'imagery';
+  key: string;
+  load: () => Promise<DecodedBundle>;
   resolve: (bundle: DecodedBundle) => void;
   reject: (error: unknown) => void;
 }
 
-/** The elevation atlas is not in the bucket. The tile keeps coarser elevation and procedural detail. */
+/** The atlas is not in the bucket. The tile keeps its ancestor's elevation or imagery. */
 export class MissingTile extends Error {
   constructor(name: string) {
-    super(`missing elevation ${name}`);
+    super(`missing atlas ${name}`);
     this.name = 'MissingTile';
   }
 }
@@ -71,22 +71,23 @@ export class BundleCache {
     return this.entries.size;
   }
 
+  /** Imagery and elevation from the local pack. */
   get(name: string): Promise<DecodedBundle> {
-    return this.enqueue(name, 'local');
+    return this.enqueue(name, () => this.loadLocal(name));
   }
 
   /** Elevation-only atlas for levels past the local imagery pack. A 404 rejects with `MissingTile`. */
   getElevation(name: string): Promise<DecodedBundle> {
-    return this.enqueue(name, 'elevation');
+    return this.enqueue(`elevation:${name}`, () => this.loadElevation(name));
   }
 
   /** Kaguya imagery atlas. A 404 rejects with `MissingTile` and the tile keeps its parent image. */
   getImagery(name: string): Promise<DecodedBundle> {
-    return this.enqueue(name, 'imagery');
+    return this.enqueue(`imagery:${name}`, () => this.loadImagery(name));
   }
 
-  private enqueue(name: string, kind: Queued['kind']): Promise<DecodedBundle> {
-    const key = cacheKey(kind, name);
+  /** Levels 7–8 have an elevation PNG and an imagery WebP under one bundle name, so the key tells them apart. */
+  private enqueue(key: string, load: Queued['load']): Promise<DecodedBundle> {
     const existing = this.entries.get(key);
     if (existing) {
       existing.touchedAt = performance.now();
@@ -99,7 +100,7 @@ export class BundleCache {
       reject = rej;
     });
     this.entries.set(key, { touchedAt: performance.now(), promise });
-    this.queue.push({ name, kind, resolve, reject });
+    this.queue.push({ key, load, resolve, reject });
     this.pump();
     return promise;
   }
@@ -148,11 +149,11 @@ export class BundleCache {
       const job = this.queue.shift();
       if (!job) break;
       this.inFlight++;
-      const finish = job.kind === 'elevation' ? this.fetchElevation(job)
-        : job.kind === 'imagery' ? this.fetchRemoteImagery(job)
-        : this.fetchImagery(job);
-      finish.catch((error: unknown) => {
-        this.entries.delete(cacheKey(job.kind, job.name));
+      job.load().then((bundle) => {
+        this.bytes += bundle.size;
+        job.resolve(bundle);
+      }).catch((error: unknown) => {
+        this.entries.delete(job.key);
         job.reject(error);
       }).finally(() => {
         this.inFlight--;
@@ -161,47 +162,38 @@ export class BundleCache {
     }
   }
 
-  private async fetchImagery(job: Queued): Promise<void> {
-    const located = (ext: 'webp' | 'png'): Promise<Response> => this.mapReady.then((map) => {
-      const key = `t/${job.name}.${ext}`;
-      return fetch(map[key] ?? key);
-    }).then((response) => {
-      if (!response.ok) throw new Error(`${response.status} ${job.name}`);
+  private async loadLocal(name: string): Promise<DecodedBundle> {
+    const map = await this.mapReady;
+    const located = async (ext: 'webp' | 'png'): Promise<Response> => {
+      const key = `t/${name}.${ext}`;
+      const response = await fetch(map[key] ?? key);
+      if (!response.ok) throw new Error(`${response.status} ${name}`);
       return response;
-    });
+    };
     const [blob, buffer] = await Promise.all([
       located('webp').then((response) => response.blob()),
       located('png').then((response) => response.arrayBuffer()),
     ]);
     const png = await this.decodePng(buffer);
-    const size = blob.size + png.data.length;
-    this.bytes += size;
-    job.resolve({ blob, dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
+    return { blob, dem: png.data, width: png.w, size: blob.size + png.data.length, atlas: null, usedAt: 0 };
   }
 
-  private async fetchRemoteImagery(job: Queued): Promise<void> {
-    const response = await fetch(`${ELEVATION_TILE_BASE}/t/${job.name}.webp`);
-    if (response.status === 404) throw new MissingTile(job.name);
-    if (!response.ok) throw new Error(`${response.status} ${job.name}`);
-    const blob = await response.blob();
-    this.bytes += blob.size;
-    job.resolve({ blob, dem: new Uint8Array(), width: 0, size: blob.size, atlas: null, usedAt: 0 });
+  private async loadImagery(name: string): Promise<DecodedBundle> {
+    const blob = await (await fetchRemote(name, 'webp')).blob();
+    return { blob, dem: new Uint8Array(), width: 0, size: blob.size, atlas: null, usedAt: 0 };
   }
 
-  private async fetchElevation(job: Queued): Promise<void> {
-    const response = await fetch(`${ELEVATION_TILE_BASE}/t/${job.name}.png`);
-    if (response.status === 404) throw new MissingTile(job.name);
-    if (!response.ok) throw new Error(`${response.status} ${job.name}`);
-    const png = await this.decodePng(await response.arrayBuffer());
-    const size = png.data.length;
-    this.bytes += size;
-    job.resolve({ blob: new Blob(), dem: png.data, width: png.w, size, atlas: null, usedAt: 0 });
+  private async loadElevation(name: string): Promise<DecodedBundle> {
+    const png = await this.decodePng(await (await fetchRemote(name, 'png')).arrayBuffer());
+    return { blob: new Blob(), dem: png.data, width: png.w, size: png.data.length, atlas: null, usedAt: 0 };
   }
 }
 
-/** Levels 7–8 fetch an elevation PNG and a Kaguya WebP under the same bundle name. */
-function cacheKey(kind: Queued['kind'], name: string): string {
-  return kind === 'local' ? name : `${kind}:${name}`;
+async function fetchRemote(name: string, ext: 'webp' | 'png'): Promise<Response> {
+  const response = await fetch(`${REMOTE_TILE_BASE}/t/${name}.${ext}`);
+  if (response.status === 404) throw new MissingTile(name);
+  if (!response.ok) throw new Error(`${response.status} ${name}`);
+  return response;
 }
 
 function stringMap(value: unknown): Record<string, string> {

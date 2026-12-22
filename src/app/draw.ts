@@ -8,7 +8,7 @@ import {
   stepFlight,
   sunTarget,
 } from '../geo/camera';
-import { IMAGE_LEVELS, IMAGE_TILE_PX, MAX_LEVEL, MESH_SIDE } from '../geo/constants';
+import { IMAGE_TILE_PX, MAX_LEVEL, MESH_SIDE } from '../geo/constants';
 import { clamp, len, sub } from '../geo/vec';
 import { frustumPlanes, logDepthCoef, viewBasis, viewProjection } from '../geo/matrices';
 import { uniform } from '../gl/program';
@@ -21,7 +21,6 @@ import {
   morphRange,
   noiseOrigin,
   optBits,
-  parentImageryUv,
   shadowStrength,
   signatureDirty,
   writeFrameSignature,
@@ -346,14 +345,14 @@ function drawScene(
     const anchor = tile.imageryAnchor();
     if (!anchor.tex) continue;
     gl.bindTexture(gl.TEXTURE_2D, anchor.tex);
-    const parent = tile.L > 0 && tile.L <= IMAGE_LEVELS && tile.parent?.tex ? tile.parent : null;
+    // The coarser picture the tile morphs toward, or the anchor again when the parent has none.
+    const coarse = tile.parent?.tex ? tile.parent : anchor;
     gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, parent?.tex ?? anchor.tex);
+    gl.bindTexture(gl.TEXTURE_2D, coarse.tex);
     gl.activeTexture(gl.TEXTURE0);
     const uv = imageryUv(tile.L, tile.x, tile.y, anchor.L, anchor.x, anchor.y);
     gl.uniform4f(uniform(program, 'uUVx'), uv[0], uv[1], uv[2], uv[3]);
-    // Without a parent texture, uTexP is the anchor's, so it takes the anchor's window too.
-    const uvP = parent ? parentImageryUv(tile.x, tile.y) : uv;
+    const uvP = imageryUv(tile.L, tile.x, tile.y, coarse.L, coarse.x, coarse.y);
     gl.uniform4f(uniform(program, 'uUVxP'), uvP[0], uvP[1], uvP[2], uvP[3]);
     gl.uniform1f(uniform(program, 'uTexM'), anchor.sizeM / (IMAGE_TILE_PX - 1));
     gl.uniform1f(uniform(program, 'uSpacing'), tile.sizeM / (MESH_SIDE - 1));

@@ -138,19 +138,10 @@ export class Tile {
   async load(): Promise<void> {
     this.state = 1;
     try {
-      await this.ensureElevation();
-      await this.ensureImagery();
-      const grid = this.demGrid;
-      const parentGrid = this.L === 0 ? grid : this.parent?.demGrid ?? null;
-      if (!grid || !parentGrid) throw new Error(`dem not ready ${this.key}`);
-      const mesh = await this.host.jobs.geom({
-        L: this.L,
-        f: this.f,
-        x: this.x,
-        y: this.y,
-        dem: grid,
-        demP: parentGrid,
-      });
+      const [mesh] = await Promise.all([
+        this.ensureElevation().then(() => this.buildMesh()),
+        this.ensureImagery(),
+      ]);
       if (this.dead) return;
       this.upload(mesh);
       this.state = 2;
@@ -167,32 +158,43 @@ export class Tile {
     }
   }
 
+  private buildMesh(): Promise<GeomResponse> {
+    const grid = this.demGrid;
+    const parentGrid = this.L === 0 ? grid : this.parent?.demGrid ?? null;
+    if (!grid || !parentGrid) throw new Error(`dem not ready ${this.key}`);
+    return this.host.jobs.geom({
+      L: this.L,
+      f: this.f,
+      x: this.x,
+      y: this.y,
+      dem: grid,
+      demP: parentGrid,
+    });
+  }
+
   private async ensureImagery(): Promise<void> {
-    if (this.L <= PACKED_IMAGE_LEVELS || this.L > IMAGE_LEVELS || this.bitmap) return;
+    if (this.L > IMAGE_LEVELS || this.bitmap) return;
+    const { bundles } = this.host;
     const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
     try {
-      const bundle = await this.host.bundles.getImagery(name);
-      const atlas = await this.host.bundles.atlas(bundle);
-      this.bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
+      const bundle = await (this.L <= PACKED_IMAGE_LEVELS ? bundles.get(name) : bundles.getImagery(name));
+      if (this.dead) return;
+      const atlas = await bundles.atlas(bundle);
+      const bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
+      // Freed meanwhile, or a retry got there first: nothing else would close this one.
+      if (this.dead || this.bitmap || this.tex) bitmap.close();
+      else this.bitmap = bitmap;
     } catch (err) {
       if (!(err instanceof MissingTile)) throw err;
     }
   }
 
   private async ensureElevation(): Promise<void> {
-    if (this.L <= PACKED_IMAGE_LEVELS) {
-      const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
-      const bundle = await this.host.bundles.get(name);
-      this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);
-      this.demGrid = { L: this.L, x: this.x, y: this.y, data: this.dem };
-      const atlas = await this.host.bundles.atlas(bundle);
-      this.bitmap = await createImageBitmap(atlas, cx * IMAGE_TILE_PX, cy * IMAGE_TILE_PX, IMAGE_TILE_PX, IMAGE_TILE_PX);
-      return;
-    }
     if (this.L <= ELEVATION_LEVELS) {
+      const { bundles } = this.host;
       const [name, cx, cy] = cellOf(this.L, this.f, this.x, this.y);
       try {
-        const bundle = await this.host.bundles.getElevation(name);
+        const bundle = await (this.L <= PACKED_IMAGE_LEVELS ? bundles.get(name) : bundles.getElevation(name));
         this.dem = demFromAtlas(bundle.dem, bundle.width, cx, cy);
         this.demGrid = { L: this.L, x: this.x, y: this.y, data: this.dem };
         return;

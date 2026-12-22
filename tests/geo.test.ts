@@ -24,6 +24,7 @@ import {
 import { DEM_SIDE, ELEVATION_LEVELS, FACE_ARC_M, FACES, IMAGE_LEVELS, IMAGE_TILE_PX, MOON_RADIUS_M, PACKED_IMAGE_LEVELS } from '../src/geo/constants';
 import { dirST, faceOf, latLonToDir } from '../src/geo/cube';
 import { frustumPlanes, viewBasis, viewProjection } from '../src/geo/matrices';
+import { cellOf } from '../src/tiles/cell';
 import { add, clamp, crs, dot, len, nrm, slerp, sub } from '../src/geo/vec';
 import { formatDistance, formatPosition } from '../src/format/readout';
 
@@ -61,6 +62,9 @@ describe('cube sphere', () => {
     expect(py).toContain(`MAX_WAC_LEVEL = ${PACKED_IMAGE_LEVELS}`);
     expect(py).toContain(`MAX_DEM_LEVEL = ${ELEVATION_LEVELS}`);
     expect(IMAGE_LEVELS).toBeGreaterThan(PACKED_IMAGE_LEVELS);
+    for (let level = 5; level <= IMAGE_LEVELS; level++) {
+      expect(py).toContain(`${level}: '${cellOf(level, 0, 0, 0)[0].split('/')[0]}'`);
+    }
     for (const face of FACES) {
       for (const axis of face) expect(py).toContain(`(${axis.join(', ')})`);
     }

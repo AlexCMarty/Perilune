@@ -14,7 +14,6 @@ import {
   morphRange,
   noiseOrigin,
   optBits,
-  parentImageryUv,
   shadowStrength,
   signatureDirty,
   writeFrameSignature,
@@ -142,7 +141,8 @@ describe('culling, shadows, and frame signature', () => {
     expect(optBits(defaultOpts(true))).toBe(0);
     expect(morphRange(0, 100, 2)).toEqual([1e12, 1]);
     expect(imageryUv(8, 5, 6, 6, 1, 1)).toEqual([0.25, 0.25, 0.25, 0.25]);
-    expect(parentImageryUv(1, 0)).toEqual([0.5, 0.5, 0.5, 0.5]);
+    expect(imageryUv(3, 1, 0, 2, 0, 0)).toEqual([0.5, 0.5, 0.5, 0.5]);
+    expect(imageryUv(7, 9, 4, 7, 9, 4)).toEqual([1, 1, 0, 0]);
     expect(noiseOrigin([-1, 4096, 63]) .fine[2]).toBe(63);
     expect(noiseOrigin([-1, 0, 0]).coarse[0]).toBe(4095);
     expect(shadowStrength(1000, false)).toBe(1);

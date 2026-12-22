@@ -1,3 +1,6 @@
+/** Atlas folders of levels 5–10. Matches `FOLDERS` in `pipeline/cube.py`. */
+const FOLDERS = 'bcdefg';
+
 /**
  * Address of a quadtree cell inside a packed imagery/elevation bundle.
  * The layout matches `layout()` in `pipeline/pack2.py`.
@@ -17,7 +20,7 @@ export function cellOf(level: number, face: number, x: number, y: number): [stri
     if (level === 4) return [name, x - (X << 3), 7 - (y - (Y << 3))];
     return [name, 8 + x - (X << 2), 3 - (y - (Y << 2))];
   }
-  const folder = ({ 5: 'b', 6: 'c', 7: 'd', 8: 'e', 9: 'f', 10: 'g' } as Record<number, string>)[level] ?? '';
+  const folder = FOLDERS[level - 5];
   if (!folder) throw new RangeError(`level ${level} is not packed`);
   return [`${folder}/${face}_${x >> 3}_${y >> 3}`, x & 7, 7 - (y & 7)];
 }
