@@ -22,6 +22,8 @@ export const PACKED_IMAGE_LEVELS = 6;
 export const ELEVATION_LEVELS = 8;
 /** Public R2 bucket on a custom domain. There is no Worker and no r2.dev host. */
 export const REMOTE_TILE_BASE = 'https://tiles.alexmarty.dev';
+/** Raise this after replacing remote atlases: browsers keep the imagery for a year under one URL. */
+export const REMOTE_TILE_VERSION = 2;
 export const MAX_LEVEL = 22;
 export const QUARTER_TURN = Math.PI / 4;
 /** Arc length, in metres, of one cube-face edge at the mean radius. */

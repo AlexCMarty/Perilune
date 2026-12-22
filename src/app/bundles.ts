@@ -1,4 +1,4 @@
-import { REMOTE_TILE_BASE } from '../geo/constants';
+import { REMOTE_TILE_BASE, REMOTE_TILE_VERSION } from '../geo/constants';
 
 const MAP_ID = '282e3f7a4ee92cbbf2d269ec6f5b6305';
 const FETCH_LIMIT = 6;
@@ -190,7 +190,7 @@ export class BundleCache {
 }
 
 async function fetchRemote(name: string, ext: 'webp' | 'png'): Promise<Response> {
-  const response = await fetch(`${REMOTE_TILE_BASE}/t/${name}.${ext}`);
+  const response = await fetch(`${REMOTE_TILE_BASE}/t/${name}.${ext}?v=${REMOTE_TILE_VERSION}`);
   if (response.status === 404) throw new MissingTile(name);
   if (!response.ok) throw new Error(`${response.status} ${name}`);
   return response;
