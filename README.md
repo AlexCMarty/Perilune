@@ -83,12 +83,12 @@ Elevation levels 7 and 8 are a separate pass. SLDEM2015 (LOLA + Kaguya Terrain C
 cd pipeline
 python3 fetch_sldem.py          # JP2 tiles + ldem_128.img into $PERILUNE_BUILD/src
 python3 sldem.py                # writes $PERILUNE_BUILD/out/t/d and e
-python3 upload_r2.py            # needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+python3 upload_r2.py            # needs CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY
 ```
 
 `fetch_sldem.py` needs curl. `sldem.py` needs GDAL with the OpenJPEG driver. A missing level 7 or 8 atlas does not fail the tile: the viewer keeps the coarser elevation and lets procedural craters fill the gap.
 
-Imagery levels 7–10 are the Kaguya Terrain Camera ortho mosaic (simulated overhead sun, 4096 px/degree, about 7.4 m). The mosaic is made of 3° JAXA tiles that are not on the LOLA control network: most sit 200–500 m from their true place, a few over 2 km. `pipeline/kaguya-shift.json` holds one measured east/north offset per tile, and the sampler undoes it. Pixels that are 0 in the ortho are filled from the level-6 WAC atlases. The script streams the 195 GB JPEG2000, or reads a local copy named by `KAGUYA_SOURCE`, and writes 8×8 WebP atlases beside the elevation PNGs (`t/d`, `t/e`) plus imagery-only `t/f` and `t/g`. Re-running skips atlases already written. `upload_r2.py --over-free` sends them; the imagery is larger than the R2 free storage tier.
+Imagery levels 7–10 are the Kaguya Terrain Camera ortho mosaic (simulated overhead sun, 4096 px/degree, about 7.4 m). The mosaic is made of 3° JAXA tiles that are not on the LOLA control network: most sit 200–500 m from their true place, a few over 2 km. `pipeline/kaguya-shift.json` holds one measured east/north offset per tile, and the sampler undoes it. Pixels that are 0 in the ortho are filled from the level-6 WAC atlases. The script streams the 195 GB JPEG2000, or reads a local copy named by `KAGUYA_SOURCE`, and writes 8×8 WebP atlases beside the elevation PNGs (`t/d`, `t/e`) plus imagery-only `t/f` and `t/g`. Re-running skips atlases already written. `upload_r2.py --over-free` sends them; the imagery is larger than the R2 free storage tier. It is sent with a one-year `Cache-Control`, so browsers may keep an old atlas for a year after one is replaced under the same name.
 
 ```sh
 # OpenJPEG 2.5.4, not the distro 2.5.0: precincts are aligned to the full mosaic,
