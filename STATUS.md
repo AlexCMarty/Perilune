@@ -24,4 +24,11 @@ Updated 2026-12-22.
   `max-age=31536000`.
 - **Viewer checked** at Tycho (desktop and narrow), Tsiolkovskiy and 57 S 170 W. Two shader/draw bugs found and fixed: imagery
   finer than 111 m was blended with a blurred copy, and missing imagery repeated an ancestor's whole picture.
-- The VM is stopped with the output on its disk. Deleting it and the disk needs the user's OK.
+- **180 degree seam, fixed on 2026-12-22.** Cube tiles beside 180 degrees were drawn from the blurry WAC fill, for two reasons.
+  The first source tile of a row was not available when the last one was sampled, and the last 16 columns of the mosaic are
+  empty but were treated as ground. 547 atlases (levels 7-10) were rebuilt on a VM from 14 source tiles and uploaded, and
+  `REMOTE_TILE_VERSION` went to 2. Only cells beside the seam changed; others in the same files moved by under 1 grey level.
+- **Not redone at the seam:** the caps within about 4 degrees of each pole, where the 16 empty columns are at most about 1 pixel wide.
+- **Gap at 180 degrees, 63-75 S.** The tile just east of 180 is 2.2 km out of place there, so about 2 km of ground is in
+  neither image. The sampler repeats a neighbour's pixels, as it does at 38 other tile edges with gaps over 500 m.
+- Both build VMs are gone. The offsets in `kaguya-shift.json` are enough to rebuild.
