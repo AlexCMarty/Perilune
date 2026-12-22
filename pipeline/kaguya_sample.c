@@ -31,7 +31,8 @@
 
 #define P 384
 #define STEP 16
-#define XSIZE 1474593
+#define XSIZE 1474593      /* columns around the Moon */
+#define IMAGE_COLS 1474577 /* the mosaic's last 16 columns are empty, so column 0 comes next */
 #define PX 0.000244135
 #define M_PER_DEG (2.0 * M_PI * 1737400.0 / 360.0)
 #define CELL_DEG 3.0
@@ -96,6 +97,13 @@ static int col_cell(double col) {
     return cell_of(col, CELLS_LON);
 }
 
+/* The mosaic column that shows a moved position, carried across 180 degrees. */
+static double fold_col(double col) {
+    if (col < 0) return col + IMAGE_COLS;
+    if (col >= IMAGE_COLS) return col - IMAGE_COLS;
+    return col;
+}
+
 static void add_shift(int cy, int cx, double coslat, double *col, double *row) {
     *col += shift_east[cy][cx] / (M_PER_DEG * PX * coslat);
     *row -= shift_north[cy][cx] / (M_PER_DEG * PX);
@@ -105,15 +113,20 @@ static void add_shift(int cy, int cx, double coslat, double *col, double *row) {
  * tiles near an edge. A tile is right when the moved position is still inside it.
  * Where tiles were pulled apart neither is, and the tile under the ground wins. */
 static void shift_pixel(double *col, double *row) {
-    int cy = cell_of(*row, CELLS_LAT), cx = col_cell(*col);
+    if (*col >= XSIZE - 0.5) *col -= XSIZE;
+    int cy = cell_of(*row, CELLS_LAT), cx = cell_of(*col, CELLS_LON);
     double coslat = row_cos(*row);
     double c = *col, r = *row;
     add_shift(cy, cx, coslat, &c, &r);
-    int ny = cell_of(r, CELLS_LAT), nx = col_cell(c);
+    c = fold_col(c);
+    int ny = cell_of(r, CELLS_LAT), nx = cell_of(c, CELLS_LON);
     if (ny != cy || nx != cx) {
         double c2 = *col, r2 = *row;
+        /* The same ground, counted from the other tile's side of 180 degrees. */
+        if (nx - cx > CELLS_LON / 2) c2 += XSIZE;
+        if (cx - nx > CELLS_LON / 2) c2 -= XSIZE;
         add_shift(ny, nx, coslat, &c2, &r2);
-        if (cell_of(r2, CELLS_LAT) == ny && col_cell(c2) == nx) {
+        if (cell_of(r2, CELLS_LAT) == ny && c2 >= 0 && c2 < IMAGE_COLS && cell_of(c2, CELLS_LON) == nx) {
             c = c2;
             r = r2;
         }
@@ -174,23 +187,16 @@ static const uint8_t *at(int col, int row) {
     return NULL;
 }
 
-static double wrap_col(double col) {
-    if (col >= 0 && col < XSIZE) return col;
-    col = fmod(col, XSIZE);
-    if (col < 0) col += XSIZE;
-    return col;
-}
-
 static int sample_bilinear(double col, double row, uint8_t *out) {
-    col = wrap_col(col);
+    col = fold_col(col);
     int c0 = (int)floor(col);
     int r0 = (int)floor(row);
     double fc = col - floor(col);
     double fr = row - floor(row);
     int c1 = c0 + 1;
     int r1 = r0 + 1;
-    if (c0 >= XSIZE) c0 -= XSIZE;
-    if (c1 >= XSIZE) c1 -= XSIZE;
+    if (c0 >= IMAGE_COLS) c0 -= IMAGE_COLS;
+    if (c1 >= IMAGE_COLS) c1 -= IMAGE_COLS;
     const uint8_t *a = at(c0, r0);
     const uint8_t *b = at(c1, r0);
     const uint8_t *c = at(c0, r1);
@@ -272,7 +278,7 @@ static int emit_tile(int face, int x, int y, uint8_t *out) {
             rmax = fmax(rmax, rowc[i]);
         }
     }
-    if (whole && cmin > 1.0 && cmax < XSIZE - 3.0) {
+    if (whole && cmin > 1.0 && cmax < IMAGE_COLS - 3.0) {
         for (int i = 0; i < nplanes; i++) {
             Plane *p = &planes[i];
             if (cmin - 2.0 < p->col0 || cmax + 2.0 >= p->col0 + p->width) continue;

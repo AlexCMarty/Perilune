@@ -56,6 +56,7 @@ if os.environ.get('KAGUYA_SOURCE'):
 CODESTREAM = 4933
 PX = 0.000244135
 XSIZE, YSIZE = 1474593, 737297
+IMAGE_COLS = 1474577  # the last 16 columns are empty
 TILE_W, TILE_H = 20000, 204800
 NX = (XSIZE + TILE_W - 1) // TILE_W
 NY = (YSIZE + TILE_H - 1) // TILE_H
@@ -900,7 +901,7 @@ class Window:
             del wrap
             self.extra = [plane for plane in self.extra if plane['kind'] != 'wrap']
             self.extra.append({
-                # The sampler folds columns into 0..XSIZE, so the strip sits at column 0.
+                # The sampler folds columns past the right edge back to 0, so the strip sits there.
                 'kind': 'wrap', 'path': self.wrap_path, 'width': HANG, 'height': height,
                 'col0': 0, 'row0': row0,
             })
@@ -1438,44 +1439,55 @@ def shift_test():
 
 
 def seam_test():
-    """Cube tiles that straddle 180 degrees need the first and the last source tile of a row."""
+    """Cube tiles beside 180 degrees need both ends of a row, joined where the image stops."""
     from cube import dir_to_latlon, st_to_dir
     work = os.path.join(BUILD, 'kaguya-seam-test')
     shutil.rmtree(work, ignore_errors=True)
     window = Window(work)
     height, row0 = VERT + 200, TILE_H
-    # A pattern of the angle from the seam, so it carries on across it.
-    rows = np.arange(height)[:, None] + row0
 
-    def pattern(col, row):
-        return 127 + 60 * np.sin(np.where(col > XSIZE / 2, col - XSIZE, col) / 40.0) + 60 * np.sin(row / 47.0)
+    def pattern(past, row):
+        """Smooth across the join. `past` counts columns from it, and is negative to the west."""
+        return 127 + 60 * np.sin(past / 40.0) + 60 * np.sin(row / 47.0)
 
     # Enough tiles that the first one has left the window when the last arrives, as in a build.
     for tx in (0, *range(NX - 4, NX)):
         x0, _y0, width, _height = tile_rect(NX + tx)
+        cols = np.arange(width) + x0
+        plane = pattern(np.where(cols > XSIZE / 2, cols - IMAGE_COLS, cols), np.arange(height)[:, None] + row0)
+        plane[:, cols >= IMAGE_COLS] = 0
         path = os.path.join(work, f'{tx}.raw')
-        np.rint(pattern(np.arange(width) + x0, rows)).astype(np.uint8).tofile(path)
+        np.rint(plane).astype(np.uint8).tofile(path)
         window.add(tx, 1, width, height, path)
-    # An offset that points across the seam from either side leaves no cube tile on one source tile.
     text = os.path.join(work, 'shift.txt')
-    east = np.zeros((60, 120, 2))
-    east[:, 0, 0], east[:, -1, 0] = -200, 200
-    np.savetxt(text, east.reshape(60, 240), fmt='%.1f')
     y = 512 + int((90.0 - (row0 + height / 2) * PX) / 45 * 512)
-    tiles = [(2, 511, y), (2, 512, y)]
-    got = dict(sample_batch(window.planes(), tiles, text))
-    for tile in tiles:
-        if tile not in got:
-            raise SystemExit(f'cube tile {tile} at the 180 degree seam was not sampled')
-        lat, lon = dir_to_latlon(st_to_dir(tile[0], *tile_st(FINE, *tile[1:], P_IMG)))
-        side = 1 if tile[1] == 511 else -1
-        lon = np.where(np.abs(lon) == 180, side * 180, lon)
-        metre = 1.0 / (2 * np.pi * 1737400.0 / 360.0 * PX)
-        col = (lon + 180.0) / PX - 0.5 + side * 200 * metre / np.cos(np.radians(lat))
-        want = pattern(col % XSIZE, (90.0 - lat) / PX - 0.5)
-        bad = float((np.abs(got[tile] - want) > 2.0).mean())
-        if bad > 0.01:
-            raise SystemExit(f'cube tile {tile} at the 180 degree seam has {bad:.2%} wrong pixels')
+    metre = 1.0 / (2 * np.pi * 1737400.0 / 360.0 * PX)
+    # East offsets west and east of 180 degrees. The first pair leaves ground that neither side
+    # shows; with the second, ground just west of 180 is shown by the tile to its east.
+    for west, east in ((200, -200), (200, 200), (-200, -200)):
+        offsets = np.zeros((60, 120, 2))
+        offsets[:, -1, 0], offsets[:, 0, 0] = west, east
+        np.savetxt(text, offsets.reshape(60, 240), fmt='%.1f')
+        tiles = [(2, 511, y), (2, 512, y)]
+        got = dict(sample_batch(window.planes(), tiles, text))
+        for tile in tiles:
+            if tile not in got:
+                raise SystemExit(f'cube tile {tile} at the 180 degree seam was not sampled')
+            lat, lon = dir_to_latlon(st_to_dir(tile[0], *tile_st(FINE, *tile[1:], P_IMG)))
+            # Ground columns from 180 degrees, then where each side's tile shows that ground.
+            on_west = tile[1] == 511
+            lon = np.where(np.abs(lon) == 180, 180 if on_west else -180, lon)
+            ground = (lon + 180.0) / PX - 0.5 - (XSIZE if on_west else 0)
+            scale = metre / np.cos(np.radians(lat))
+            from_west = ground + XSIZE - IMAGE_COLS + west * scale
+            from_east = ground + east * scale
+            own, other = (from_west, from_east) if on_west else (from_east, from_west)
+            left = own >= 0 if on_west else own < 0
+            shown = other >= 0 if on_west else other < 0
+            want = pattern(np.where(left & shown, other, own), (90.0 - lat) / PX - 0.5)
+            bad = float((np.abs(got[tile] - want) > 2.0).mean())
+            if bad > 0.01:
+                raise SystemExit(f'cube tile {tile} at the 180 degree seam has {bad:.2%} wrong pixels')
     shutil.rmtree(work)
 
 
