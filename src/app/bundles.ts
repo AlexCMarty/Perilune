@@ -1,4 +1,5 @@
 import { REMOTE_TILE_BASE, REMOTE_TILE_VERSION } from '../geo/constants';
+import { decodeAtlas } from './atlas';
 
 const MAP_ID = '282e3f7a4ee92cbbf2d269ec6f5b6305';
 const FETCH_LIMIT = 6;
@@ -108,7 +109,7 @@ export class BundleCache {
   atlas(bundle: DecodedBundle): Promise<ImageBitmap> {
     bundle.usedAt = performance.now();
     if (!bundle.atlas) {
-      bundle.atlas = createImageBitmap(bundle.blob);
+      bundle.atlas = decodeAtlas(bundle.blob);
       this.openAtlases.add(bundle);
       if (this.openAtlases.size > 8) {
         const stale = [...this.openAtlases]

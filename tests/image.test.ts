@@ -19,4 +19,14 @@ describe('imagery upload', () => {
     expect(tile).not.toContain('gl.UNSIGNED_BYTE, this.bitmap');
     expect(tile).toContain('copyRedChannel');
   });
+
+  it('decodes Firefox imagery atlases without createImageBitmap on the blob', () => {
+    const bundles = readFileSync(new URL('../src/app/bundles.ts', import.meta.url), 'utf8');
+    expect(bundles).not.toContain('createImageBitmap(bundle.blob)');
+    expect(bundles).toContain('decodeAtlas');
+    const atlas = readFileSync(new URL('../src/app/atlas.ts', import.meta.url), 'utf8');
+    expect(atlas).toContain('image.decode()');
+    expect(atlas).toContain('createImageBitmap(image)');
+    expect(atlas).toContain('createImageBitmap(blob)');
+  });
 });
